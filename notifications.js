@@ -1,8 +1,55 @@
 window.NotificationManager = {
   initialized: false,
 
+  getBasePath() {
+    return window.location.pathname.replace(/[^/]*$/, "");
+  },
+
+  async showLocalNotification(title, body) {
+    if (!("Notification" in window) || Notification.permission !== "granted") {
+      return false;
+    }
+
+    const options = {
+      body,
+      tag: "the-prepper-alert",
+      renotify: true,
+      vibrate: [200, 100, 200]
+    };
+
+    try {
+      if ("serviceWorker" in navigator) {
+        let reg = await navigator.serviceWorker.getRegistration("./");
+        if (!reg) {
+          reg = await navigator.serviceWorker.register("./sw.js");
+        }
+        if (reg && reg.showNotification) {
+          await reg.showNotification(title, options);
+          return true;
+        }
+        const readyReg = await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("SW timeout")), 2500))
+        ]);
+        if (readyReg && readyReg.showNotification) {
+          await readyReg.showNotification(title, options);
+          return true;
+        }
+      }
+    } catch (err) {
+      console.warn("SW showNotification fallback:", err);
+    }
+
+    try {
+      new Notification(title, options);
+      return true;
+    } catch (e) {
+      console.error("Notification failed:", e);
+      return false;
+    }
+  },
+
   async init(settings) {
-    // Register offline PWA service worker (works on http/https)
     if ("serviceWorker" in navigator && window.location.protocol.startsWith("http")) {
       try {
         await navigator.serviceWorker.register("./sw.js");
@@ -11,15 +58,15 @@ window.NotificationManager = {
       }
     }
 
-    // Initialize OneSignal v16 if user added App ID in Settings
     if (settings && settings.oneSignalAppId && !this.initialized) {
+      const basePath = this.getBasePath();
       window.OneSignalDeferred = window.OneSignalDeferred || [];
       window.OneSignalDeferred.push(async (OneSignal) => {
         try {
           await OneSignal.init({
             appId: settings.oneSignalAppId.trim(),
             allowLocalhostAsSecureOrigin: true,
-            serviceWorkerParam: { scope: "./" },
+            serviceWorkerParam: { scope: basePath },
             serviceWorkerPath: "OneSignalSDKWorker.js"
           });
           this.initialized = true;
@@ -30,6 +77,11 @@ window.NotificationManager = {
     }
   },
 
+  getAuthHeader(restKey) {
+    const clean = restKey.trim();
+    return clean.startsWith("os_v2_") ? `Key ${clean}` : `Basic ${clean}`;
+  },
+
   async enablePush(settings) {
     if (!("Notification" in window)) {
       return { ok: false, msg: "Is browser mein notifications supported nahi hain." };
@@ -37,18 +89,27 @@ window.NotificationManager = {
 
     const perm = await Notification.requestPermission();
     if (perm !== "granted") {
-      return { ok: false, msg: "Notification permission block hai. Browser settings se Allow karein." };
+      return { ok: false, msg: "Notification permission block hai. Chrome Site Settings se Allow karein." };
     }
 
     if (settings && settings.oneSignalAppId) {
       window.OneSignalDeferred = window.OneSignalDeferred || [];
       window.OneSignalDeferred.push(async (OneSignal) => {
-        await OneSignal.Notifications.requestPermission();
+        try {
+          await OneSignal.Notifications.requestPermission();
+          await OneSignal.User.PushSubscription.optIn();
+        } catch (e) {
+          console.error("OneSignal optIn error:", e);
+        }
       });
-      return { ok: true, msg: "Background Push Notifications enabled! Ab app band hone par bhi alert aayega." };
+      return { ok: true, msg: "Background Push enabled! Ab 'Send Test Notification' dabakar check karein." };
     }
 
-    return { ok: true, msg: "Browser notifications enabled! Background push ke liye Settings mein OneSignal App ID dalein." };
+    await this.showLocalNotification(
+      "The Prepper — Local Alerts Active ✅",
+      "Device notification chalu ho gaya hai! App band hone par push ke liye OneSignal App ID dalein."
+    );
+    return { ok: true, msg: "Local notification enabled! Background push ke liye OneSignal keys dalein." };
   },
 
   async scheduleTopicPush(topic, examName, subjectName, dueDateStr, timeStr, settings) {
@@ -68,20 +129,20 @@ window.NotificationManager = {
 
       const payload = {
         app_id: settings.oneSignalAppId.trim(),
-        included_segments: ["Subscribed Users"],
+        included_segments: ["Total Subscriptions"],
         headings: { en: `Revision Due: ${subjectName}` },
         contents: {
-          en: `[${examName}] "${topic.title}" ka Revision #${topic.stage} aaj due hai! Retention bachane ke liye revise karein.`
+          en: `[${examName}] "${topic.title}" ka Revision #${topic.stage} aaj due hai! Revise karein.`
         },
         send_after: sendAfter.toUTCString(),
         url: window.location.href
       };
 
-      const res = await fetch("https://onesignal.com/api/v1/notifications", {
+      const res = await fetch("https://api.onesignal.com/notifications", {
         method: "POST",
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "Authorization": `Basic ${settings.oneSignalRestKey.trim()}`
+          "Authorization": this.getAuthHeader(settings.oneSignalRestKey)
         },
         body: JSON.stringify(payload)
       });
@@ -94,48 +155,60 @@ window.NotificationManager = {
   },
 
   async sendTestNotification(settings) {
+    if (!("Notification" in window) || Notification.permission !== "granted") {
+      return { ok: false, msg: "Pehle 'Enable Push Notifications' par click karke permission Allow karein." };
+    }
+
     if (settings && settings.oneSignalAppId && settings.oneSignalRestKey) {
       try {
-        const res = await fetch("https://onesignal.com/api/v1/notifications", {
+        const res = await fetch("https://api.onesignal.com/notifications", {
           method: "POST",
           headers: {
             "Content-Type": "application/json; charset=utf-8",
-            "Authorization": `Basic ${settings.oneSignalRestKey.trim()}`
+            "Authorization": this.getAuthHeader(settings.oneSignalRestKey)
           },
           body: JSON.stringify({
             app_id: settings.oneSignalAppId.trim(),
-            included_segments: ["Subscribed Users"],
-            headings: { en: "The Prepper — Test Push ✅" },
-            contents: { en: "Badhai ho! Aapke background revision notifications bilkul sahi kaam kar rahe hain." }
+            included_segments: ["Total Subscriptions"],
+            headings: { en: "The Prepper — Background Push ✅" },
+            contents: { en: "Badhai ho! App band hone par bhi revision notifications aayenge." },
+            url: window.location.href
           })
         });
-        if (res.ok) return { ok: true, msg: "OneSignal background test push bhej diya gaya hai!" };
+        const data = await res.json();
+        if (res.ok && !data.errors) {
+          return { ok: true, msg: "OneSignal background push bhej diya gaya hai!" };
+        }
+        return {
+          ok: false,
+          msg: `OneSignal error: ${(data.errors && data.errors[0]) || "Pehle Enable Push dabakar device subscribe karein."}`
+        };
       } catch (e) {
-        console.error(e);
+        return { ok: false, msg: "Network error: OneSignal server se connection nahi ho paaya." };
       }
     }
 
-    if ("Notification" in window && Notification.permission === "granted") {
-      new Notification("The Prepper — Local Alert ✅", {
-        body: "Browser notification active hai! Background push ke liye OneSignal keys check karein."
-      });
-      return { ok: true, msg: "Local browser test notification bheja gaya." };
-    }
-
-    return { ok: false, msg: "Pehle 'Enable Notifications' button par click karke permission dein." };
+    const shown = await this.showLocalNotification(
+      "The Prepper — Test Notification ✅",
+      "Android notification kaam kar raha hai! Background push ke liye OneSignal App ID aur REST API Key dalein."
+    );
+    return shown
+      ? { ok: true, msg: "Test notification aapke phone ke notification bar mein bhej diya gaya hai!" }
+      : { ok: false, msg: "Phone Settings > Apps > Chrome > Notifications check karein ki wo ON hai." };
   },
 
-  checkDueTodayBanner(dueCount, overdueCount) {
+  async checkDueTodayBanner(dueCount, overdueCount) {
     const todayKey = new Date().toISOString().slice(0, 10);
     const lastNotified = localStorage.getItem("the_prepper_last_daily_alert");
     if (lastNotified === todayKey) return;
 
     const total = dueCount + overdueCount;
     if (total > 0 && "Notification" in window && Notification.permission === "granted") {
-      new Notification("The Prepper — Aaj Ka Revision Target", {
-        body: `Aaj ${dueCount} topics due hain aur ${overdueCount} overdue hain. Forgetting curve se pehle revise karein!`
-      });
-      localStorage.setItem("the_prepper_last_daily_alert", todayKey);
+      const shown = await this.showLocalNotification(
+        "The Prepper — Aaj Ka Revision Target",
+        `Aaj ${dueCount} topics due hain aur ${overdueCount} overdue hain. Forgetting curve se pehle revise karein!`
+      );
+      if (shown) localStorage.setItem("the_prepper_last_daily_alert", todayKey);
     }
   },
 
@@ -180,3 +253,4 @@ window.NotificationManager = {
     return true;
   }
 };
+
