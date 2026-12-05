@@ -17,7 +17,6 @@
     "the_prepper_last_daily_alert"
   ]);
 
-  // Strictly sync ONLY The Prepper app keys (never Firestore/browser internal keys)
   function isAppSyncKey(key) {
     return (
       typeof key === "string" &&
@@ -28,12 +27,14 @@
 
   function getSyncableLocalData() {
     const data = {};
+    const keys = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (isAppSyncKey(k)) {
-        data[k] = localStorage.getItem(k);
-      }
+      if (isAppSyncKey(k)) keys.push(k);
     }
+    keys.sort().forEach((k) => {
+      data[k] = localStorage.getItem(k);
+    });
     return data;
   }
 
@@ -50,6 +51,7 @@
   let appBooted = false;
   let isApplyingRemote = false;
   let syncTimer = null;
+  let lastSyncedSnapshot = "";
 
   function scheduleCloudPush() {
     if (!currentUser || isApplyingRemote) return;
@@ -57,6 +59,14 @@
     syncTimer = setTimeout(async () => {
       try {
         const payload = getSyncableLocalData();
+        const serialized = JSON.stringify(payload);
+
+        // Hard stop: never write if data hasn't actually changed
+        if (!serialized || serialized === "{}" || serialized === lastSyncedSnapshot) {
+          return;
+        }
+
+        lastSyncedSnapshot = serialized;
         let structuredFields = {};
 
         if (payload.the_prepper_state_v1) {
@@ -67,25 +77,24 @@
           } catch (e) {}
         }
 
-        // Overwrite document cleanly (no merge) so old firestore_* junk keys are wiped
         await db
           .collection("users")
           .doc(currentUser.uid)
           .collection("appData")
           .doc("state")
           .set({
+            exams: structuredFields.exams || [],
+            settings: structuredFields.settings || {},
             storage: payload,
-            ...structuredFields,
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-            email: currentUser.email || ""
+            email: currentUser.email || "",
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
           });
       } catch (err) {
         console.error("Firestore sync write error:", err);
       }
-    }, 600);
+    }, 800);
   }
 
-  // Hook localStorage mutations to auto-sync to Firestore
   const origSetItem = Storage.prototype.setItem;
   const origRemoveItem = Storage.prototype.removeItem;
 
@@ -103,7 +112,6 @@
     }
   };
 
-  // Ensure DOMContentLoaded listeners inside app.js fire even if loaded after auth
   const origDocAddEventListener = document.addEventListener.bind(document);
   document.addEventListener = function (type, listener, options) {
     if (type === "DOMContentLoaded" && document.readyState !== "loading") {
@@ -238,8 +246,8 @@
   async function bootAppScripts() {
     if (appBooted) return;
     appBooted = true;
-    await loadScript("./notifications.js");
-    await loadScript("./app.js");
+    await loadScript("./notifications.js?v=3");
+    await loadScript("./app.js?v=3");
     setTimeout(() => scheduleCloudPush(), 1000);
   }
 
@@ -251,6 +259,7 @@
 
     if (!user) {
       currentUser = null;
+      lastSyncedSnapshot = "";
       status.textContent = "Apne syllabus aur revision progress ko cloud par sync rakhne ke liye Google se login karein.";
       btn.style.display = "flex";
       btn.disabled = false;
@@ -264,7 +273,6 @@
     renderUserPill(user);
 
     const stateDocRef = db.collection("users").doc(user.uid).collection("appData").doc("state");
-    let hadOldJunk = false;
 
     try {
       clearAppLocalData();
@@ -272,14 +280,17 @@
 
       if (snap.exists && snap.data().storage) {
         isApplyingRemote = true;
+        const cleanRemote = {};
         const remoteStorage = snap.data().storage;
-        Object.keys(remoteStorage).forEach((k) => {
-          if (isAppSyncKey(k) && remoteStorage[k] !== null) {
-            origSetItem.call(localStorage, k, remoteStorage[k]);
-          } else if (!isAppSyncKey(k)) {
-            hadOldJunk = true;
-          }
-        });
+        Object.keys(remoteStorage)
+          .sort()
+          .forEach((k) => {
+            if (isAppSyncKey(k) && remoteStorage[k] !== null) {
+              origSetItem.call(localStorage, k, remoteStorage[k]);
+              cleanRemote[k] = remoteStorage[k];
+            }
+          });
+        lastSyncedSnapshot = JSON.stringify(cleanRemote);
         isApplyingRemote = false;
       }
     } catch (err) {
@@ -290,28 +301,31 @@
     overlay.classList.add("hidden");
     await bootAppScripts();
 
-    if (hadOldJunk) {
-      setTimeout(() => scheduleCloudPush(), 800);
-    }
-
-    // Listen for live updates from other devices
+    // Sync updates coming from another device only
     stateDocRef.onSnapshot((docSnap) => {
       if (!docSnap.exists || docSnap.metadata.hasPendingWrites) return;
       const remoteStorage = docSnap.data().storage || {};
-      let changed = false;
+      const cleanRemote = {};
+      Object.keys(remoteStorage)
+        .sort()
+        .forEach((k) => {
+          if (isAppSyncKey(k) && remoteStorage[k] !== null) {
+            cleanRemote[k] = remoteStorage[k];
+          }
+        });
+
+      const remoteSerialized = JSON.stringify(cleanRemote);
+      if (remoteSerialized === lastSyncedSnapshot) return;
 
       isApplyingRemote = true;
-      Object.keys(remoteStorage).forEach((k) => {
-        if (isAppSyncKey(k) && localStorage.getItem(k) !== remoteStorage[k]) {
-          origSetItem.call(localStorage, k, remoteStorage[k]);
-          changed = true;
-        }
+      lastSyncedSnapshot = remoteSerialized;
+      Object.keys(cleanRemote).forEach((k) => {
+        origSetItem.call(localStorage, k, cleanRemote[k]);
       });
-      isApplyingRemote = false;
-
-      if (changed && window.App && typeof window.App.init === "function") {
+      if (window.App && typeof window.App.init === "function") {
         window.App.init();
       }
+      isApplyingRemote = false;
     });
   });
 })();
