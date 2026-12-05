@@ -12,19 +12,18 @@
   const auth = firebase.auth();
   const db = firebase.firestore();
 
-  // Enable offline persistence so app works without internet too
-  db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
-
   const DEVICE_ONLY_KEYS = new Set([
     "the_prepper_os_sub_id",
     "the_prepper_last_daily_alert"
   ]);
 
+  // Strictly sync ONLY The Prepper app keys (never Firestore/browser internal keys)
   function isAppSyncKey(key) {
-    if (!key || DEVICE_ONLY_KEYS.has(key)) return false;
-    const lower = key.toLowerCase();
-    if (lower.startsWith("firebase") || lower.includes("onesignal")) return false;
-    return true;
+    return (
+      typeof key === "string" &&
+      key.startsWith("the_prepper_") &&
+      !DEVICE_ONLY_KEYS.has(key)
+    );
   }
 
   function getSyncableLocalData() {
@@ -58,23 +57,32 @@
     syncTimer = setTimeout(async () => {
       try {
         const payload = getSyncableLocalData();
+        let structuredFields = {};
+
+        if (payload.the_prepper_state_v1) {
+          try {
+            const parsed = JSON.parse(payload.the_prepper_state_v1);
+            if (Array.isArray(parsed.exams)) structuredFields.exams = parsed.exams;
+            if (parsed.settings) structuredFields.settings = parsed.settings;
+          } catch (e) {}
+        }
+
+        // Overwrite document cleanly (no merge) so old firestore_* junk keys are wiped
         await db
           .collection("users")
           .doc(currentUser.uid)
           .collection("appData")
           .doc("state")
-          .set(
-            {
-              storage: payload,
-              updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-              email: currentUser.email || ""
-            },
-            { merge: true }
-          );
+          .set({
+            storage: payload,
+            ...structuredFields,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+            email: currentUser.email || ""
+          });
       } catch (err) {
         console.error("Firestore sync write error:", err);
       }
-    }, 500);
+    }, 600);
   }
 
   // Hook localStorage mutations to auto-sync to Firestore
@@ -172,8 +180,13 @@
     status.textContent = "Opening Google Sign-In...";
 
     try {
-      // Support Capacitor Native GoogleAuth plugin in Phase 2 APK as well as Web
-      if (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform() && window.Capacitor.Plugins && window.Capacitor.Plugins.GoogleAuth) {
+      if (
+        window.Capacitor &&
+        window.Capacitor.isNativePlatform &&
+        window.Capacitor.isNativePlatform() &&
+        window.Capacitor.Plugins &&
+        window.Capacitor.Plugins.GoogleAuth
+      ) {
         const googleUser = await window.Capacitor.Plugins.GoogleAuth.signIn();
         const credential = firebase.auth.GoogleAuthProvider.credential(googleUser.authentication.idToken);
         await auth.signInWithCredential(credential);
@@ -227,8 +240,7 @@
     appBooted = true;
     await loadScript("./notifications.js");
     await loadScript("./app.js");
-    // Guarantee initial default syllabus gets pushed to Firestore on first-ever login
-    setTimeout(() => scheduleCloudPush(), 1200);
+    setTimeout(() => scheduleCloudPush(), 1000);
   }
 
   auth.onAuthStateChanged(async (user) => {
@@ -252,9 +264,9 @@
     renderUserPill(user);
 
     const stateDocRef = db.collection("users").doc(user.uid).collection("appData").doc("state");
+    let hadOldJunk = false;
 
     try {
-      // Do NOT migrate old guest localStorage; start clean and load from Firestore
       clearAppLocalData();
       const snap = await stateDocRef.get();
 
@@ -264,11 +276,12 @@
         Object.keys(remoteStorage).forEach((k) => {
           if (isAppSyncKey(k) && remoteStorage[k] !== null) {
             origSetItem.call(localStorage, k, remoteStorage[k]);
+          } else if (!isAppSyncKey(k)) {
+            hadOldJunk = true;
           }
         });
         isApplyingRemote = false;
       }
-      // If snap does not exist (first login), localStorage stays clean so app.js seeds default exams & syllabus and pushes to Firestore
     } catch (err) {
       console.error("Initial Firestore fetch failed:", err);
       isApplyingRemote = false;
@@ -277,7 +290,11 @@
     overlay.classList.add("hidden");
     await bootAppScripts();
 
-    // Listen for live updates from other devices (e.g., phone <-> laptop)
+    if (hadOldJunk) {
+      setTimeout(() => scheduleCloudPush(), 800);
+    }
+
+    // Listen for live updates from other devices
     stateDocRef.onSnapshot((docSnap) => {
       if (!docSnap.exists || docSnap.metadata.hasPendingWrites) return;
       const remoteStorage = docSnap.data().storage || {};
