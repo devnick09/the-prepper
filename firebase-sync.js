@@ -61,7 +61,6 @@
         const payload = getSyncableLocalData();
         const serialized = JSON.stringify(payload);
 
-        // Hard stop: never write if data hasn't actually changed
         if (!serialized || serialized === "{}" || serialized === lastSyncedSnapshot) {
           return;
         }
@@ -246,8 +245,8 @@
   async function bootAppScripts() {
     if (appBooted) return;
     appBooted = true;
-    await loadScript("./notifications.js?v=3");
-    await loadScript("./app.js?v=3");
+    await loadScript("./notifications.js?v=4");
+    await loadScript("./app.js?v=4");
     setTimeout(() => scheduleCloudPush(), 1000);
   }
 
@@ -280,17 +279,28 @@
 
       if (snap.exists && snap.data().storage) {
         isApplyingRemote = true;
+        const docData = snap.data();
+        const remoteStorage = docData.storage;
         const cleanRemote = {};
-        const remoteStorage = snap.data().storage;
+        let hasJunkKeys = false;
+
         Object.keys(remoteStorage)
           .sort()
           .forEach((k) => {
             if (isAppSyncKey(k) && remoteStorage[k] !== null) {
               origSetItem.call(localStorage, k, remoteStorage[k]);
               cleanRemote[k] = remoteStorage[k];
+            } else {
+              hasJunkKeys = true;
             }
           });
-        lastSyncedSnapshot = JSON.stringify(cleanRemote);
+
+        // Force one clean rewrite if old firestore_* junk exists or structured exams field is missing
+        if (hasJunkKeys || !Array.isArray(docData.exams)) {
+          lastSyncedSnapshot = "";
+        } else {
+          lastSyncedSnapshot = JSON.stringify(cleanRemote);
+        }
         isApplyingRemote = false;
       }
     } catch (err) {
@@ -301,7 +311,6 @@
     overlay.classList.add("hidden");
     await bootAppScripts();
 
-    // Sync updates coming from another device only
     stateDocRef.onSnapshot((docSnap) => {
       if (!docSnap.exists || docSnap.metadata.hasPendingWrites) return;
       const remoteStorage = docSnap.data().storage || {};
