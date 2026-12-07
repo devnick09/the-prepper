@@ -1,0 +1,18 @@
+{
+  "appId": "com.theprepiq.prepper",
+  "appName": "The Prepper",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "iconColor": "#4f46e5"
+    },
+    "GoogleAuth": {
+      "scopes": ["profile", "email"],
+      "serverClientId": "463498235080-l1d6pl783b6fg5nd3c0m6rrq2paqel4d.apps.googleusercontent.com",
+      "forceCodeForRefreshToken": true
+    }
+  }
+}
