@@ -8,6 +8,8 @@
     appId: "1:463498235080:web:d41335755fdf76c91669fd"
   };
 
+  const WEB_CLIENT_ID = "463498235080-l1d6pl783b6fg5nd3c0m6rrq2paqel4d.apps.googleusercontent.com";
+
   firebase.initializeApp(firebaseConfig);
   const auth = firebase.auth();
   const db = firebase.firestore();
@@ -194,8 +196,16 @@
         window.Capacitor.Plugins &&
         window.Capacitor.Plugins.GoogleAuth
       ) {
-        const googleUser = await window.Capacitor.Plugins.GoogleAuth.signIn();
-        const credential = firebase.auth.GoogleAuthProvider.credential(googleUser.authentication.idToken);
+        const GoogleAuth = window.Capacitor.Plugins.GoogleAuth;
+        await GoogleAuth.initialize({
+          clientId: WEB_CLIENT_ID,
+          scopes: ["profile", "email"],
+          grantOfflineAccess: true
+        });
+        const googleUser = await GoogleAuth.signIn();
+        const idToken = googleUser.authentication && googleUser.authentication.idToken;
+        if (!idToken) throw new Error("Google ID Token nahi mila.");
+        const credential = firebase.auth.GoogleAuthProvider.credential(idToken);
         await auth.signInWithCredential(credential);
       } else {
         const provider = new firebase.auth.GoogleAuthProvider();
@@ -204,7 +214,7 @@
       }
     } catch (err) {
       console.error("Google Sign-In failed:", err);
-      status.textContent = `Login error: ${err.message}`;
+      status.textContent = `Login error: ${err.message || err}`;
       btn.disabled = false;
     }
   }
@@ -226,6 +236,15 @@
       <button class="tp-logout-btn" id="tp-logout-trigger" title="Sign Out">Exit</button>
     `;
     document.getElementById("tp-logout-trigger").onclick = async () => {
+      if (
+        window.Capacitor &&
+        window.Capacitor.isNativePlatform &&
+        window.Capacitor.isNativePlatform() &&
+        window.Capacitor.Plugins &&
+        window.Capacitor.Plugins.GoogleAuth
+      ) {
+        await window.Capacitor.Plugins.GoogleAuth.signOut().catch(() => {});
+      }
       await auth.signOut();
       clearAppLocalData();
       window.location.reload();
@@ -245,8 +264,8 @@
   async function bootAppScripts() {
     if (appBooted) return;
     appBooted = true;
-    await loadScript("./notifications.js?v=4");
-    await loadScript("./app.js?v=4");
+    await loadScript("./notifications.js?v=5");
+    await loadScript("./app.js?v=5");
     setTimeout(() => scheduleCloudPush(), 1000);
   }
 
@@ -295,7 +314,6 @@
             }
           });
 
-        // Force one clean rewrite if old firestore_* junk exists or structured exams field is missing
         if (hasJunkKeys || !Array.isArray(docData.exams)) {
           lastSyncedSnapshot = "";
         } else {
