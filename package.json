@@ -1,0 +1,15 @@
+{
+  "name": "the-prepper",
+  "version": "1.0.0",
+  "description": "The Prepper — Scientific Spaced Revision Tracker",
+  "private": true,
+  "dependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/core": "^6.1.2",
+    "@capacitor/local-notifications": "^6.1.1",
+    "@codetrix-studio/capacitor-google-auth": "^3.4.0-rc.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2"
+  }
+}
