@@ -65,21 +65,58 @@ jobs:
             }
 
             const mainActivityPath = "android/app/src/main/java/com/theprepiq/prepper/MainActivity.java";
-            let mainActivity = fs.readFileSync(mainActivityPath, "utf8");
-            const overrideCode = [
+            const javaLines = [
+              "package com.theprepiq.prepper;",
+              "",
+              "import android.graphics.Color;",
+              "import android.os.Bundle;",
+              "import android.view.Window;",
+              "import android.view.WindowManager;",
+              "import android.webkit.JavascriptInterface;",
+              "import androidx.core.view.WindowCompat;",
+              "import androidx.core.view.WindowInsetsControllerCompat;",
+              "import com.getcapacitor.BridgeActivity;",
+              "",
               "public class MainActivity extends BridgeActivity {",
+              "    @Override",
+              "    protected void onCreate(Bundle savedInstanceState) {",
+              "        super.onCreate(savedInstanceState);",
+              "        applySystemBars(\"#ffffff\", true);",
+              "    }",
+              "",
               "    @Override",
               "    public void onStart() {",
               "        super.onStart();",
               "        if (this.bridge != null && this.bridge.getWebView() != null) {",
               "            this.bridge.getWebView().setVerticalScrollBarEnabled(false);",
               "            this.bridge.getWebView().setHorizontalScrollBarEnabled(false);",
+              "            this.bridge.getWebView().addJavascriptInterface(new Object() {",
+              "                @JavascriptInterface",
+              "                public void setSystemBars(final String colorHex, final boolean isLight) {",
+              "                    runOnUiThread(() -> applySystemBars(colorHex, isLight));",
+              "                }",
+              "            }, \"AndroidTheme\");",
               "        }",
               "    }",
+              "",
+              "    private void applySystemBars(String colorHex, boolean isLight) {",
+              "        try {",
+              "            Window window = getWindow();",
+              "            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);",
+              "            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);",
+              "            int color = Color.parseColor(colorHex);",
+              "            window.setStatusBarColor(color);",
+              "            window.setNavigationBarColor(color);",
+              "            WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());",
+              "            if (controller != null) {",
+              "                controller.setAppearanceLightStatusBars(isLight);",
+              "                controller.setAppearanceLightNavigationBars(isLight);",
+              "            }",
+              "        } catch (Exception ignored) {}",
+              "    }",
               "}"
-            ].join("\n");
-            mainActivity = mainActivity.replace("public class MainActivity extends BridgeActivity {}", overrideCode);
-            fs.writeFileSync(mainActivityPath, mainActivity, "utf8");
+            ];
+            fs.writeFileSync(mainActivityPath, javaLines.join("\n"), "utf8");
           '
           npx cap sync android
 
