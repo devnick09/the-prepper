@@ -36,7 +36,7 @@ jobs:
       - name: Install Capacitor dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Add Android platform & patch permissions
+      - name: Add Android platform & patch native config
         run: |
           npx cap add android
           node -e '
@@ -55,6 +55,7 @@ jobs:
               manifest = manifest.replace("<application", missing.join("\n    ") + "\n\n    <application");
               fs.writeFileSync(manifestPath, manifest, "utf8");
             }
+
             const stringsPath = "android/app/src/main/res/values/strings.xml";
             let stringsXml = fs.readFileSync(stringsPath, "utf8");
             const tag = "<string name=\"server_client_id\">463498235080-l1d6pl783b6fg5nd3c0m6rrq2paqel4d.apps.googleusercontent.com</string>";
@@ -62,6 +63,21 @@ jobs:
               stringsXml = stringsXml.replace("</resources>", "    " + tag + "\n</resources>");
               fs.writeFileSync(stringsPath, stringsXml, "utf8");
             }
+
+            const mainActivityPath = "android/app/src/main/java/com/theprepiq/prepper/MainActivity.java";
+            let mainActivity = fs.readFileSync(mainActivityPath, "utf8");
+            const overrideCode = `public class MainActivity extends BridgeActivity {
+    @Override
+    public void onStart() {
+        super.onStart();
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            this.bridge.getWebView().setVerticalScrollBarEnabled(false);
+            this.bridge.getWebView().setHorizontalScrollBarEnabled(false);
+        }
+    }
+}`;
+            mainActivity = mainActivity.replace("public class MainActivity extends BridgeActivity {}", overrideCode);
+            fs.writeFileSync(mainActivityPath, mainActivity, "utf8");
           '
           npx cap sync android
 
