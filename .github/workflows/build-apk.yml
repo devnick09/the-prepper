@@ -66,16 +66,18 @@ jobs:
 
             const mainActivityPath = "android/app/src/main/java/com/theprepiq/prepper/MainActivity.java";
             let mainActivity = fs.readFileSync(mainActivityPath, "utf8");
-            const overrideCode = `public class MainActivity extends BridgeActivity {
-    @Override
-    public void onStart() {
-        super.onStart();
-        if (this.bridge != null && this.bridge.getWebView() != null) {
-            this.bridge.getWebView().setVerticalScrollBarEnabled(false);
-            this.bridge.getWebView().setHorizontalScrollBarEnabled(false);
-        }
-    }
-}`;
+            const overrideCode = [
+              "public class MainActivity extends BridgeActivity {",
+              "    @Override",
+              "    public void onStart() {",
+              "        super.onStart();",
+              "        if (this.bridge != null && this.bridge.getWebView() != null) {",
+              "            this.bridge.getWebView().setVerticalScrollBarEnabled(false);",
+              "            this.bridge.getWebView().setHorizontalScrollBarEnabled(false);",
+              "        }",
+              "    }",
+              "}"
+            ].join("\n");
             mainActivity = mainActivity.replace("public class MainActivity extends BridgeActivity {}", overrideCode);
             fs.writeFileSync(mainActivityPath, mainActivity, "utf8");
           '
