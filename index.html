@@ -2,53 +2,60 @@
 <html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#4f46e5" />
   <title>The Prepper — Scientific Spaced Revision Tracker</title>
   <link rel="manifest" href="./manifest.json" />
-  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./style.css?v=6" />
   <!-- OneSignal Web Push SDK v16 -->
   <script src="https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand" onclick="App.switchTab('today')">
-        <div class="brand-logo">TP</div>
-        <div>
-          <h1>The Prepper</h1>
-          <span class="brand-sub">Forgetting Curve Revision Engine</span>
+      <div class="topbar-row">
+        <div class="brand" onclick="App.switchTab('today')">
+          <div class="brand-logo">TP</div>
+          <div>
+            <h1>The Prepper</h1>
+            <span class="brand-sub">Forgetting Curve Engine</span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button class="icon-btn" id="theme-toggle" title="Toggle Dark/Light Theme" onclick="App.toggleTheme()">🌓</button>
         </div>
       </div>
 
-      <div class="topbar-actions">
-        <div class="search-box">
-          <input type="text" id="global-search" placeholder="Search topic, subject, notes..." oninput="App.handleSearch(this.value)" />
-        </div>
-        <button class="icon-btn" id="theme-toggle" title="Toggle Dark/Light Theme" onclick="App.toggleTheme()">🌓</button>
+      <div class="search-box">
+        <input type="text" id="global-search" placeholder="🔍 Search topic, subject, notes..." oninput="App.handleSearch(this.value)" />
       </div>
     </div>
   </header>
 
-  <nav class="nav-tabs" id="main-nav">
-    <button class="nav-btn active" data-tab="today" onclick="App.switchTab('today')">
-      <span>📅 Today</span>
-      <span class="nav-badge" id="due-badge">0</span>
-    </button>
-    <button class="nav-btn" data-tab="syllabus" onclick="App.switchTab('syllabus')">
-      <span>📚 Syllabus</span>
-    </button>
-    <button class="nav-btn" data-tab="stats" onclick="App.switchTab('stats')">
-      <span>📊 Statistics</span>
-    </button>
-    <button class="nav-btn" data-tab="settings" onclick="App.switchTab('settings')">
-      <span>⚙️ Settings</span>
-    </button>
-  </nav>
-
   <main class="container" id="app-content">
     <!-- Dynamic views render here -->
   </main>
+
+  <nav class="nav-tabs" id="main-nav">
+    <button class="nav-btn active" data-tab="today" onclick="App.switchTab('today')">
+      <span class="nav-icon">📅</span>
+      <span class="nav-label">Today</span>
+      <span class="nav-badge" id="due-badge">0</span>
+    </button>
+    <button class="nav-btn" data-tab="syllabus" onclick="App.switchTab('syllabus')">
+      <span class="nav-icon">📚</span>
+      <span class="nav-label">Syllabus</span>
+    </button>
+    <button class="nav-btn" data-tab="stats" onclick="App.switchTab('stats')">
+      <span class="nav-icon">📊</span>
+      <span class="nav-label">Statistics</span>
+    </button>
+    <button class="nav-btn" data-tab="settings" onclick="App.switchTab('settings')">
+      <span class="nav-icon">⚙️</span>
+      <span class="nav-label">Settings</span>
+    </button>
+  </nav>
 
   <!-- Universal Reusable Modal -->
   <div class="modal-overlay hidden" id="modal-overlay" onclick="if(event.target === this) App.closeModal()">
@@ -71,7 +78,7 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 
   <!-- Data & Cloud Auth/Sync Loader -->
-  <script src="./syllabus-data.js?v=5"></script>
-  <script src="./firebase-sync.js?v=5"></script>
+  <script src="./syllabus-data.js?v=6"></script>
+  <script src="./firebase-sync.js?v=6"></script>
 </body>
 </html>
