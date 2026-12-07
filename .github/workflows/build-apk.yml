@@ -1,0 +1,110 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Prepare www web bundle
+        run: |
+          mkdir -p www
+          cp index.html style.css manifest.json app.js syllabus-data.js notifications.js firebase-sync.js www/
+          [ -f sw.js ] && cp sw.js www/ || true
+
+      - name: Install Capacitor dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Add Android platform & patch permissions
+        run: |
+          npx cap add android
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let manifest = fs.readFileSync(manifestPath, "utf8");
+            const perms = [
+              "<uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />",
+              "<uses-permission android:name=\"android.permission.SCHEDULE_EXACT_ALARM\" />",
+              "<uses-permission android:name=\"android.permission.USE_EXACT_ALARM\" />",
+              "<uses-permission android:name=\"android.permission.RECEIVE_BOOT_COMPLETED\" />",
+              "<uses-permission android:name=\"android.permission.WAKE_LOCK\" />"
+            ];
+            const missing = perms.filter(p => !manifest.includes(p));
+            if (missing.length) {
+              manifest = manifest.replace("<application", missing.join("\n    ") + "\n\n    <application");
+              fs.writeFileSync(manifestPath, manifest, "utf8");
+            }
+            const stringsPath = "android/app/src/main/res/values/strings.xml";
+            let stringsXml = fs.readFileSync(stringsPath, "utf8");
+            const tag = "<string name=\"server_client_id\">463498235080-l1d6pl783b6fg5nd3c0m6rrq2paqel4d.apps.googleusercontent.com</string>";
+            if (!stringsXml.includes("server_client_id")) {
+              stringsXml = stringsXml.replace("</resources>", "    " + tag + "\n</resources>");
+              fs.writeFileSync(stringsPath, stringsXml, "utf8");
+            }
+          '
+          npx cap sync android
+
+      - name: Ensure persistent signing keystore
+        run: |
+          if [ ! -f signing.keystore ]; then
+            keytool -genkeypair -v -keystore signing.keystore -alias prepper \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass prepper123 -keypass prepper123 \
+              -dname "CN=ThePrepper, OU=Dev, O=ThePrepIQ, L=Gorakhpur, ST=UP, C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add signing.keystore
+            git commit -m "Add persistent Android signing keystore [skip ci]"
+            git push
+          fi
+          SHA1=$(keytool -list -v -keystore signing.keystore -alias prepper -storepass prepper123 | grep "SHA1:" | awk '{print $2}')
+          echo "### 🔑 Android Signing SHA-1 Fingerprint" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "$SHA1" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "Paste this SHA-1 in Firebase Console -> Project Settings -> Android App (com.theprepiq.prepper)" >> $GITHUB_STEP_SUMMARY
+
+      - name: Build & Sign Release APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+          cd ..
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -p -f -v 4 \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            app-release-aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks signing.keystore \
+            --ks-key-alias prepper \
+            --ks-pass pass:prepper123 \
+            --key-pass pass:prepper123 \
+            --out The-Prepper.apk \
+            app-release-aligned.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: The-Prepper-APK
+          path: The-Prepper.apk
