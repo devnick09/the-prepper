@@ -129,13 +129,13 @@
     style.textContent = `
       #tp-auth-overlay {
         position: fixed; inset: 0; z-index: 9999;
-        background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(8px);
+        background: rgba(15, 23, 42, 0.94); backdrop-filter: blur(8px);
         display: flex; align-items: center; justify-content: center; padding: 20px;
       }
       #tp-auth-overlay.hidden { display: none; }
       .tp-auth-card {
         background: #1e293b; color: #f8fafc; border: 1px solid #334155;
-        border-radius: 16px; max-width: 380px; width: 100%; padding: 28px 24px;
+        border-radius: 18px; max-width: 360px; width: 100%; padding: 28px 22px;
         text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.4);
       }
       .tp-auth-logo {
@@ -144,22 +144,12 @@
         align-items: center; justify-content: center; margin-bottom: 14px;
       }
       .tp-google-btn {
-        margin-top: 20px; width: 100%; padding: 12px 16px; border-radius: 10px;
+        margin-top: 20px; width: 100%; padding: 12px 16px; border-radius: 12px;
         border: none; background: #ffffff; color: #0f172a; font-weight: 600;
         font-size: 15px; cursor: pointer; display: flex; align-items: center;
         justify-content: center; gap: 10px;
       }
       .tp-google-btn:disabled { opacity: 0.6; cursor: not-allowed; }
-      .tp-user-pill {
-        display: inline-flex; align-items: center; gap: 6px;
-        background: rgba(79, 70, 229, 0.14); border: 1px solid rgba(79, 70, 229, 0.35);
-        padding: 4px 8px; border-radius: 999px; font-size: 12px;
-      }
-      .tp-user-pill img { width: 20px; height: 20px; border-radius: 50%; }
-      .tp-logout-btn {
-        background: transparent; border: none; color: #ef4444;
-        font-weight: 600; font-size: 11px; cursor: pointer; padding: 2px 4px;
-      }
     `;
     document.head.appendChild(style);
 
@@ -229,10 +219,15 @@
       pill.className = "tp-user-pill";
       actions.appendChild(pill);
     }
-    const firstName = (user.displayName || user.email || "User").split(" ")[0];
+    const rawName = (user.displayName || user.email || "User").trim();
+    const firstName = rawName.split(" ")[0];
+    const initial = (firstName[0] || "U").toUpperCase();
     pill.innerHTML = `
-      ${user.photoURL ? `<img src="${user.photoURL}" alt="" />` : ""}
-      <span>${firstName}</span>
+      <span class="tp-avatar">
+        ${initial}
+        ${user.photoURL ? `<img src="${user.photoURL}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : ""}
+      </span>
+      <span class="tp-user-name">${firstName}</span>
       <button class="tp-logout-btn" id="tp-logout-trigger" title="Sign Out">Exit</button>
     `;
     document.getElementById("tp-logout-trigger").onclick = async () => {
@@ -264,8 +259,8 @@
   async function bootAppScripts() {
     if (appBooted) return;
     appBooted = true;
-    await loadScript("./notifications.js?v=5");
-    await loadScript("./app.js?v=5");
+    await loadScript("./notifications.js?v=6");
+    await loadScript("./app.js?v=6");
     setTimeout(() => scheduleCloudPush(), 1000);
   }
 
