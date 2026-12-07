@@ -1,5 +1,30 @@
 window.NotificationManager = {
   initPromise: null,
+  CHANNEL_ID: "the_prepper_reminders",
+
+  isNativeAndroid() {
+    return Boolean(
+      window.Capacitor &&
+      window.Capacitor.isNativePlatform &&
+      window.Capacitor.isNativePlatform() &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.LocalNotifications
+    );
+  },
+
+  getLocalNotifications() {
+    return window.Capacitor.Plugins.LocalNotifications;
+  },
+
+  hashTopicId(str) {
+    let hash = 0;
+    const s = String(str || "topic");
+    for (let i = 0; i < s.length; i++) {
+      hash = (hash << 5) - hash + s.charCodeAt(i);
+      hash |= 0;
+    }
+    return (Math.abs(hash) % 1900000000) + 1000;
+  },
 
   getBasePath() {
     return window.location.pathname.replace(/[^/]*$/, "");
@@ -19,7 +44,118 @@ window.NotificationManager = {
     }
   },
 
+  async ensureAndroidChannel() {
+    if (!this.isNativeAndroid()) return;
+    try {
+      const LN = this.getLocalNotifications();
+      await LN.createChannel({
+        id: this.CHANNEL_ID,
+        name: "Revision Reminders",
+        description: "Daily spaced-repetition revision alerts",
+        importance: 5,
+        visibility: 1,
+        vibration: true
+      });
+    } catch (e) {
+      console.warn("Channel setup warning:", e);
+    }
+  },
+
+  async syncAllOfflineSchedules(settings) {
+    if (!this.isNativeAndroid()) return;
+    try {
+      const LN = this.getLocalNotifications();
+      const perm = await LN.checkPermissions();
+      if (perm.display !== "granted") return;
+
+      await this.ensureAndroidChannel();
+
+      const reminderTime = (settings && settings.reminderTime) || "08:30";
+      const [hh, mm] = reminderTime.split(":").map((n) => parseInt(n, 10) || 0);
+
+      // 1. Daily recurring offline alarm at user's chosen time (even if app isn't opened for days)
+      await LN.cancel({ notifications: [{ id: 999001 }] }).catch(() => {});
+      await LN.schedule({
+        notifications: [
+          {
+            id: 999001,
+            channelId: this.CHANNEL_ID,
+            title: "The Prepper — Daily Revision Check 📚",
+            body: "Aaj ke due topics revise karne ka samay ho gaya hai. App khol kar target check karein!",
+            schedule: {
+              on: { hour: hh, minute: mm },
+              every: "day",
+              allowWhileIdle: true
+            }
+          }
+        ]
+      });
+
+      // 2. Schedule exact offline alarms for every upcoming topic in local state
+      const raw = localStorage.getItem("the_prepper_state_v1");
+      if (!raw) return;
+      const state = JSON.parse(raw);
+      if (!state || !Array.isArray(state.exams)) return;
+
+      const now = new Date();
+      const batch = [];
+
+      state.exams.forEach((exam) => {
+        (exam.subjects || []).forEach((sub) => {
+          (sub.topics || []).forEach((topic) => {
+            if (!topic.nextDue || topic.completed) return;
+            const sendAt = new Date(`${topic.nextDue}T${reminderTime}:00+05:30`);
+            if (sendAt > now) {
+              batch.push({
+                id: this.hashTopicId(topic.id),
+                channelId: this.CHANNEL_ID,
+                title: `Revision Due: ${sub.name}`,
+                body: `[${exam.name}] "${topic.title}" ka Revision #${topic.stage || 1} aaj due hai!`,
+                schedule: { at: sendAt, allowWhileIdle: true }
+              });
+            }
+          });
+        });
+      });
+
+      if (batch.length > 0) {
+        await LN.cancel({ notifications: batch.map((b) => ({ id: b.id })) }).catch(() => {});
+        await LN.schedule({ notifications: batch });
+      }
+    } catch (e) {
+      console.error("Offline schedule sync error:", e);
+    }
+  },
+
   async showLocalNotification(title, body) {
+    if (this.isNativeAndroid()) {
+      try {
+        const LN = this.getLocalNotifications();
+        let perm = await LN.checkPermissions();
+        if (perm.display !== "granted") {
+          perm = await LN.requestPermissions();
+        }
+        if (perm.display !== "granted") return false;
+
+        await this.ensureAndroidChannel();
+        await LN.schedule({
+          notifications: [
+            {
+              id: Math.floor(Date.now() % 1000000000),
+              channelId: this.CHANNEL_ID,
+              title,
+              body,
+              schedule: { at: new Date(Date.now() + 1200), allowWhileIdle: true }
+            }
+          ]
+        });
+        return true;
+      } catch (e) {
+        console.error("Native notification error:", e);
+        return false;
+      }
+    }
+
     if (!("Notification" in window) || Notification.permission !== "granted") {
       return false;
     }
@@ -52,6 +188,12 @@ window.NotificationManager = {
   },
 
   async init(settings) {
+    if (this.isNativeAndroid()) {
+      await this.ensureAndroidChannel();
+      await this.syncAllOfflineSchedules(settings);
+      return;
+    }
+
     const hasOneSignal = settings && settings.oneSignalAppId && settings.oneSignalAppId.trim();
 
     if (!hasOneSignal) {
@@ -112,6 +254,34 @@ window.NotificationManager = {
   },
 
   async enablePush(settings) {
+    if (this.isNativeAndroid()) {
+      try {
+        const LN = this.getLocalNotifications();
+        const perm = await LN.requestPermissions();
+        if (perm.display !== "granted") {
+          return {
+            ok: false,
+            msg: "Permission denied. Phone Settings > Apps > The Prepper > Notifications ON karein."
+          };
+        }
+
+        if (LN.checkExactNotificationSetting) {
+          const exact = await LN.checkExactNotificationSetting();
+          if (exact && exact.exact_alarm !== "granted" && LN.changeExactNotificationSetting) {
+            await LN.changeExactNotificationSetting();
+          }
+        }
+
+        await this.syncAllOfflineSchedules(settings);
+        return {
+          ok: true,
+          msg: "Offline Android Notifications Enabled! Bina internet ke bhi exact time par alert aayega."
+        };
+      } catch (e) {
+        return { ok: false, msg: `Android notification error: ${e.message || e}` };
+      }
+    }
+
     if (!("Notification" in window)) {
       return { ok: false, msg: "Is browser mein notifications supported nahi hain." };
     }
@@ -171,6 +341,37 @@ window.NotificationManager = {
   },
 
   async scheduleTopicPush(topic, examName, subjectName, dueDateStr, timeStr, settings) {
+    if (this.isNativeAndroid()) {
+      try {
+        const LN = this.getLocalNotifications();
+        const perm = await LN.checkPermissions();
+        if (perm.display !== "granted") return false;
+
+        await this.ensureAndroidChannel();
+        const targetTime = timeStr || "08:30";
+        const sendAt = new Date(`${dueDateStr}T${targetTime}:00+05:30`);
+        if (sendAt <= new Date()) return false;
+
+        const id = this.hashTopicId(topic.id);
+        await LN.cancel({ notifications: [{ id }] }).catch(() => {});
+        await LN.schedule({
+          notifications: [
+            {
+              id,
+              channelId: this.CHANNEL_ID,
+              title: `Revision Due: ${subjectName}`,
+              body: `[${examName}] "${topic.title}" ka Revision #${topic.stage} aaj due hai! Revise karein.`,
+              schedule: { at: sendAt, allowWhileIdle: true }
+            }
+          ]
+        });
+        return true;
+      } catch (err) {
+        console.error("Native offline schedule failed:", err);
+        return false;
+      }
+    }
+
     if (!settings || !settings.oneSignalAppId || !settings.oneSignalRestKey) {
       return false;
     }
@@ -220,6 +421,16 @@ window.NotificationManager = {
   },
 
   async sendTestNotification(settings) {
+    if (this.isNativeAndroid()) {
+      const shown = await this.showLocalNotification(
+        "The Prepper — Offline Notification ✅",
+        "Badhai ho! Ab bina internet ke bhi phone par exact time par revision alerts aayenge."
+      );
+      return shown
+        ? { ok: true, msg: "Offline test notification bhej diya gaya hai!" }
+        : { ok: false, msg: "Pehle 'Enable Push Notifications' dabakar permission Allow karein." };
+    }
+
     if (!("Notification" in window) || Notification.permission !== "granted") {
       return { ok: false, msg: "Pehle 'Enable Push Notifications' dabakar permission Allow karein." };
     }
@@ -277,7 +488,18 @@ window.NotificationManager = {
     if (lastNotified === todayKey) return;
 
     const total = dueCount + overdueCount;
-    if (total > 0 && "Notification" in window && Notification.permission === "granted") {
+    if (total <= 0) return;
+
+    if (this.isNativeAndroid()) {
+      const shown = await this.showLocalNotification(
+        "The Prepper — Aaj Ka Revision Target",
+        `Aaj ${dueCount} topics due hain aur ${overdueCount} overdue hain. Forgetting curve se pehle revise karein!`
+      );
+      if (shown) localStorage.setItem("the_prepper_last_daily_alert", todayKey);
+      return;
+    }
+
+    if ("Notification" in window && Notification.permission === "granted") {
       const shown = await this.showLocalNotification(
         "The Prepper — Aaj Ka Revision Target",
         `Aaj ${dueCount} topics due hain aur ${overdueCount} overdue hain. Forgetting curve se pehle revise karein!`
