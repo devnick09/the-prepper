@@ -1,4 +1,4 @@
-const CACHE_NAME = "the-prepper-cache-v2";
+const CACHE_NAME = "the-prepper-cache-v3";
 const ASSETS = [
   "./",
   "./index.html",
@@ -7,6 +7,7 @@ const ASSETS = [
   "./firebase-sync.js",
   "./notifications.js",
   "./mock-service.js",
+  "./mock-ui.js",
   "./app.js",
   "./manifest.json"
 ];
