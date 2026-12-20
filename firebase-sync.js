@@ -264,10 +264,15 @@
     appBooted = true;
     await loadScript("./notifications.js?v=6");
     await loadScript("./mock-service.js?v=1");
+    await loadScript("./mock-ui.js?v=1");
     if (window.MockService && typeof window.MockService.init === "function") {
-      window.MockService.init({ db, auth, user: currentUser });
+      window.MockService.init({ db, auth, user: currentUser }).then(() => {
+        if (window.MockUI && typeof window.MockUI.onCloudReady === "function") {
+          window.MockUI.onCloudReady();
+        }
+      });
     }
-    await loadScript("./app.js?v=6");
+    await loadScript("./app.js?v=7");
     setTimeout(() => scheduleCloudPush(), 1000);
   }
 
