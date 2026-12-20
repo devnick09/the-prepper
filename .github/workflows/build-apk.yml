@@ -30,7 +30,7 @@ jobs:
       - name: Prepare www web bundle
         run: |
           mkdir -p www
-          cp index.html style.css manifest.json app.js syllabus-data.js notifications.js firebase-sync.js mock-service.js www/
+          cp index.html style.css manifest.json app.js syllabus-data.js notifications.js firebase-sync.js mock-service.js mock-ui.js www/
           [ -f sw.js ] && cp sw.js www/ || true
 
       - name: Install Capacitor dependencies
