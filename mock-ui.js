@@ -1,4 +1,7 @@
 (function () {
+  const SESSION_KEY = "tp_mock_cache_session_v1";
+  const OPT_KEYS = ["A", "B", "C", "D"];
+
   const SAMPLE_JSON = JSON.stringify(
     {
       subject: "Agronomy (Shasya Vigyan)",
@@ -33,6 +36,13 @@
   let _initialBankSyncTried = false;
   let _validateTimer = null;
 
+  // Step 3 Runner state
+  let _pendingLaunch = null; // { bank, mode, questions, timerMode }
+  let _runner = null;
+  let _timerId = null;
+  let _isSubmitting = false;
+  let _visibilityBound = false;
+
   function esc(str) {
     return String(str === undefined || str === null ? "" : str)
       .replace(/&/g, "&amp;")
@@ -46,11 +56,116 @@
     return !!(window.MockService && typeof window.MockService.getBankIndex === "function");
   }
 
+  function getCurrentUid() {
+    return window.firebase && firebase.auth && firebase.auth().currentUser
+      ? firebase.auth().currentUser.uid
+      : "";
+  }
+
   function toast(msg) {
     if (window.App && typeof window.App.toast === "function") {
       window.App.toast(msg);
     }
   }
+
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    const mm = String(mins).padStart(2, "0");
+    const ss = String(rem).padStart(2, "0");
+    return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function getModeLabel(mode) {
+    if (mode === "touch2_only") return "Touch 2 Retry";
+    if (mode === "wrong_only") return "Wrong Only";
+    if (mode === "skipped_only") return "Skipped Only";
+    return "Full Mock";
+  }
+
+  // ---- Draft Session Storage (under tp_mock_cache_, ignored by firebase-sync.js) ----
+
+  function readDraftRaw() {
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function readDraftForBank(bankKey, contentHash = null) {
+    const draft = readDraftRaw();
+    const uid = getCurrentUid();
+    if (!draft || !uid) return null;
+    if (draft.ownerUid !== uid || draft.bankKey !== bankKey) return null;
+    if (contentHash && draft.contentHash !== contentHash) return null;
+    if (!Array.isArray(draft.questionIds) || draft.questionIds.length === 0) return null;
+    return draft;
+  }
+
+  function getDraftAnsweredCount(draft) {
+    if (!draft || !draft.responses) return 0;
+    return draft.questionIds.filter((id) => {
+      const v = draft.responses[id];
+      return Number.isInteger(v) && v >= 0 && v <= 3;
+    }).length;
+  }
+
+  function getElapsedSec() {
+    if (!_runner) return 0;
+    const runningPart = _runner.segmentStartMs
+      ? Math.max(0, Math.floor((Date.now() - _runner.segmentStartMs) / 1000))
+      : 0;
+    return Math.max(0, (_runner.elapsedBaseSec || 0) + runningPart);
+  }
+
+  function pauseClockSegment() {
+    if (!_runner || !_runner.segmentStartMs) return;
+    _runner.elapsedBaseSec = getElapsedSec();
+    _runner.segmentStartMs = null;
+  }
+
+  function resumeClockSegment() {
+    if (!_runner || _runner.segmentStartMs) return;
+    _runner.segmentStartMs = Date.now();
+  }
+
+  function saveDraft() {
+    if (!_runner) return;
+    const uid = getCurrentUid();
+    if (!uid) return;
+    const payload = {
+      ownerUid: uid,
+      bankKey: _runner.bank.bankKey,
+      contentHash: _runner.bank.contentHash || "",
+      mode: _runner.mode,
+      questionIds: _runner.questions.map((q) => q.id),
+      responses: _runner.responses,
+      visited: _runner.visited,
+      marked: _runner.marked,
+      currentIndex: _runner.currentIndex,
+      timerMode: _runner.timerMode,
+      limitSec: _runner.limitSec,
+      elapsedBaseSec: getElapsedSec(),
+      savedAt: Date.now()
+    };
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+    } catch (e) {
+      // Storage quota fallback — keep running in memory
+    }
+  }
+
+  function clearDraft() {
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch (e) {}
+  }
+
+  // ---- Dashboard Helpers (Step 2) ----
 
   function getTopicLookupMap() {
     const map = {};
@@ -184,6 +299,9 @@
   function renderBankCard(row) {
     const st = row.status;
     const attempt = st.attempt;
+    const draft = readDraftForBank(row.bankKey, row.contentHash);
+    const draftDone = draft ? getDraftAnsweredCount(draft) : 0;
+
     let statusBadge = `<span class="badge badge-neutral">Not Attempted</span>`;
     if (attempt && attempt.lastScore !== undefined) {
       statusBadge = st.isWeak
@@ -204,14 +322,20 @@
         <div class="mock-bank-meta">
           <span class="badge badge-purple">${esc(row.subject)}</span>
           <span>${row.questionCount} Qs</span>
+          ${draft ? `<span class="badge badge-neutral">Paused ${draftDone}/${draft.questionIds.length}</span>` : ""}
           ${row.missingExpCount > 0 ? `<span style="color: var(--warning);">• ${row.missingExpCount} missing exp</span>` : ""}
           ${row.linkedTopic ? `<span>• Linked: ${esc(row.linkedTopic.title)}</span>` : ""}
         </div>
         ${weakNote}
         ${attempt ? formatAttemptSummary(attempt) : ""}
         <div class="topic-actions" style="margin-top: 10px;">
+          ${draft ? `
+            <button class="btn btn-sm btn-success" data-bank-key="${esc(row.bankKey)}" onclick="MockUI.resumeDraft(this.dataset.bankKey)">
+              ▶ Resume (${draftDone}/${draft.questionIds.length})
+            </button>
+          ` : ""}
           <button class="btn btn-sm btn-primary" data-bank-key="${esc(row.bankKey)}" onclick="MockUI.launchMock(this.dataset.bankKey, 'full')">
-            ▶ Take Mock
+            ${draft ? "↻ Start Fresh" : "▶ Take Mock"}
           </button>
           ${st.touch2Count > 0 ? `
             <button class="btn btn-sm btn-warning" data-bank-key="${esc(row.bankKey)}" onclick="MockUI.launchMock(this.dataset.bankKey, 'touch2_only')">
@@ -329,6 +453,8 @@
       }
     `;
   }
+
+  // ---- JSON Import Modal (Step 2) ----
 
   function buildTopicSelectOptions() {
     if (!window.App || !window.App.state || !Array.isArray(window.App.state.exams)) {
@@ -674,6 +800,8 @@
   async function confirmDelete(bankKey, deleteAttempt) {
     try {
       await window.MockService.deleteMockBank(bankKey, { deleteAttempt: !!deleteAttempt });
+      const activeDraft = readDraftForBank(bankKey);
+      if (activeDraft) clearDraft();
       window.App.closeModal();
       rerenderIfActive();
       toast(deleteAttempt ? "Bank aur result dono delete ho gaye." : "Bank delete ho gaya.");
@@ -683,13 +811,690 @@
     }
   }
 
-  function launchMock(bankKey, mode) {
-    // Wired to full Testbook-style Mock Runner in Step 3
-    toast(
-      mode === "touch2_only"
-        ? "Step 3/4 (Runner + Weak Re-attempt) add hone ke baad ye start hoga."
-        : "Bank ready hai! Step 3 mein Mock Runner UI add hoga."
-    );
+  // ---- Step 3: Testbook-Style Mock Runner ----
+
+  async function launchMock(bankKey, mode = "full") {
+    if (!hasService()) return toast("Mock service abhi ready nahi hai.");
+    if (_runner) return;
+
+    let bank;
+    try {
+      bank = await window.MockService.getMockBank(bankKey);
+    } catch (err) {
+      toast("Bank load nahi ho paaya — internet check karein.");
+      return;
+    }
+
+    if (!bank || !Array.isArray(bank.questions) || bank.questions.length === 0) {
+      toast("Is chapter bank mein koi questions nahi mile.");
+      return;
+    }
+
+    let questions = bank.questions.slice();
+    if (mode !== "full") {
+      const attempt = window.MockService.getLocalAttemptsMap()[bankKey] || {};
+      let subsetIds = [];
+      if (mode === "wrong_only") {
+        subsetIds = Array.isArray(attempt.wrongIds) ? attempt.wrongIds : [];
+      } else if (mode === "skipped_only") {
+        subsetIds = Array.isArray(attempt.skippedIds) ? attempt.skippedIds : [];
+      } else {
+        subsetIds = Array.isArray(attempt.touch2Ids)
+          ? attempt.touch2Ids
+          : [...new Set([...(attempt.wrongIds || []), ...(attempt.skippedIds || [])])];
+      }
+      const allowed = new Set(subsetIds);
+      questions = bank.questions.filter((q) => allowed.has(q.id));
+      if (questions.length === 0) {
+        toast("Is mode ke liye koi pending question nahi bacha.");
+        return;
+      }
+    }
+
+    _pendingLaunch = {
+      bank,
+      mode,
+      questions,
+      timerMode: "stopwatch"
+    };
+    openStartSheet();
+  }
+
+  function openStartSheet() {
+    if (!_pendingLaunch) return;
+    const { bank, mode, questions, timerMode } = _pendingLaunch;
+    const n = questions.length;
+    const existingDraft = readDraftForBank(bank.bankKey, bank.contentHash);
+
+    const bodyHtml = `
+      <div style="margin-bottom: 12px;">
+        <div style="font-size: var(--fs-md); font-weight: 700; color: var(--text);">${esc(bank.chapter)}</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; font-size: var(--fs-xs); color: var(--text-muted);">
+          <span class="badge badge-purple">${esc(bank.subject)}</span>
+          <span class="badge badge-neutral">${esc(getModeLabel(mode))}</span>
+          <span class="badge badge-neutral">${n} Questions</span>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label>Timer Mode</label>
+        <div class="mock-timer-choices">
+          <button type="button" class="exam-pill ${timerMode === "stopwatch" ? "active" : ""}" onclick="MockUI.setLaunchTimerMode('stopwatch')">
+            Stopwatch
+          </button>
+          <button type="button" class="exam-pill ${timerMode === "45" ? "active" : ""}" onclick="MockUI.setLaunchTimerMode('45')">
+            45s / Q (${formatDuration(n * 45)})
+          </button>
+          <button type="button" class="exam-pill ${timerMode === "60" ? "active" : ""}" onclick="MockUI.setLaunchTimerMode('60')">
+            60s / Q (${formatDuration(n * 60)})
+          </button>
+        </div>
+      </div>
+
+      <div class="mock-callout mock-callout-info">
+        <strong>Testbook-style Rules:</strong>
+        <ul>
+          <li>Difficulty tags, answers aur explanations <strong>submit hone tak hidden</strong> rahenge.</li>
+          <li><strong>Answered &amp; Marked for Review</strong> submit par grade hota hai.</li>
+          <li>Koi bhi galat ya skipped question automatic <strong>Needs Touch 2</strong> banega.</li>
+        </ul>
+      </div>
+
+      ${existingDraft ? `
+        <div class="mock-callout mock-callout-warning">
+          Purana paused session (${getDraftAnsweredCount(existingDraft)}/${existingDraft.questionIds.length} answered) replace ho jaayega agar aap naya mock start karte hain.
+        </div>
+      ` : ""}
+    `;
+
+    const footerHtml = `
+      <button class="btn btn-outline" type="button" onclick="App.closeModal()">Cancel</button>
+      <button class="btn btn-primary" type="button" onclick="MockUI.confirmStartRunner()">▶ Start Mock</button>
+    `;
+
+    window.App.openModal("Start Chapter Mock", bodyHtml, footerHtml);
+  }
+
+  function setLaunchTimerMode(timerMode) {
+    if (!_pendingLaunch) return;
+    _pendingLaunch.timerMode = timerMode;
+    openStartSheet();
+  }
+
+  function confirmStartRunner() {
+    if (!_pendingLaunch) return;
+    const { bank, mode, questions, timerMode } = _pendingLaunch;
+    _pendingLaunch = null;
+
+    const limitSec = timerMode === "45"
+      ? questions.length * 45
+      : timerMode === "60"
+        ? questions.length * 60
+        : 0;
+
+    clearDraft();
+    window.App.closeModal();
+
+    const firstId = questions[0].id;
+    _runner = {
+      bank,
+      mode,
+      questions,
+      responses: {},
+      visited: { [firstId]: true },
+      marked: {},
+      currentIndex: 0,
+      timerMode,
+      limitSec,
+      elapsedBaseSec: 0,
+      segmentStartMs: Date.now()
+    };
+
+    mountRunner();
+    saveDraft();
+    startTimer();
+  }
+
+  async function resumeDraft(bankKey) {
+    if (!hasService() || _runner) return;
+    const draft = readDraftForBank(bankKey);
+    if (!draft) {
+      toast("Saved session nahi mila.");
+      rerenderIfActive();
+      return;
+    }
+
+    let bank;
+    try {
+      bank = await window.MockService.getMockBank(bankKey);
+    } catch (e) {
+      toast("Bank load nahi ho paaya.");
+      return;
+    }
+
+    if (!bank || (draft.contentHash && bank.contentHash !== draft.contentHash)) {
+      clearDraft();
+      toast("Bank update ho gaya tha — fresh mock start karein.");
+      rerenderIfActive();
+      return;
+    }
+
+    const qMap = {};
+    bank.questions.forEach((q) => { qMap[q.id] = q; });
+    const questions = draft.questionIds.map((id) => qMap[id]).filter(Boolean);
+    if (questions.length === 0) {
+      clearDraft();
+      toast("Saved session invalid tha — fresh mock start karein.");
+      rerenderIfActive();
+      return;
+    }
+
+    const safeIndex = Math.max(0, Math.min(questions.length - 1, draft.currentIndex || 0));
+    const visited = draft.visited && typeof draft.visited === "object" ? { ...draft.visited } : {};
+    visited[questions[safeIndex].id] = true;
+
+    _runner = {
+      bank,
+      mode: draft.mode || "full",
+      questions,
+      responses: draft.responses && typeof draft.responses === "object" ? { ...draft.responses } : {},
+      visited,
+      marked: draft.marked && typeof draft.marked === "object" ? { ...draft.marked } : {},
+      currentIndex: safeIndex,
+      timerMode: draft.timerMode || "stopwatch",
+      limitSec: Number(draft.limitSec) || 0,
+      elapsedBaseSec: Number(draft.elapsedBaseSec) || 0,
+      segmentStartMs: Date.now()
+    };
+
+    mountRunner();
+    startTimer();
+  }
+
+  function isAnswered(qId) {
+    if (!_runner) return false;
+    const v = _runner.responses[qId];
+    return Number.isInteger(v) && v >= 0 && v <= 3;
+  }
+
+  function computePaletteCounts() {
+    const stats = {
+      total: 0,
+      answeredOnly: 0,
+      answeredMarked: 0,
+      markedOnly: 0,
+      notAnswered: 0,
+      notVisited: 0,
+      answeredTotal: 0,
+      unansweredTotal: 0
+    };
+    if (!_runner) return stats;
+
+    stats.total = _runner.questions.length;
+    _runner.questions.forEach((q) => {
+      const hasAns = isAnswered(q.id);
+      const isMark = !!_runner.marked[q.id];
+      const isVis = !!_runner.visited[q.id];
+
+      if (hasAns && isMark) stats.answeredMarked++;
+      else if (hasAns) stats.answeredOnly++;
+      else if (isMark) stats.markedOnly++;
+      else if (isVis) stats.notAnswered++;
+      else stats.notVisited++;
+    });
+
+    stats.answeredTotal = stats.answeredOnly + stats.answeredMarked;
+    stats.unansweredTotal = stats.total - stats.answeredTotal;
+    return stats;
+  }
+
+  function getPaletteStateClass(q) {
+    const hasAns = isAnswered(q.id);
+    const isMark = !!_runner.marked[q.id];
+    const isVis = !!_runner.visited[q.id];
+    if (hasAns && isMark) return "answered-review";
+    if (hasAns) return "answered";
+    if (isMark) return "review";
+    if (isVis) return "not-answered";
+    return "";
+  }
+
+  function mountRunner() {
+    let el = document.getElementById("tp-mock-runner");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "tp-mock-runner";
+      el.className = "mock-runner-overlay";
+      document.body.appendChild(el);
+    }
+    document.body.style.overflow = "hidden";
+    bindVisibilityListener();
+    renderRunner(true);
+  }
+
+  function unmountRunner() {
+    stopTimer();
+    const el = document.getElementById("tp-mock-runner");
+    if (el) el.remove();
+    document.body.style.overflow = "";
+    _runner = null;
+  }
+
+  function bindVisibilityListener() {
+    if (_visibilityBound) return;
+    _visibilityBound = true;
+    document.addEventListener("visibilitychange", () => {
+      if (!_runner) return;
+      if (document.hidden) {
+        if (_runner.timerMode === "stopwatch") {
+          pauseClockSegment();
+        }
+        saveDraft();
+      } else {
+        if (_runner.timerMode === "stopwatch") {
+          resumeClockSegment();
+        }
+        updateTimerBadge();
+      }
+    });
+  }
+
+  function getTimerDisplay() {
+    if (!_runner) return { text: "00:00", cls: "" };
+    const elapsed = getElapsedSec();
+    if (_runner.limitSec > 0) {
+      const rem = Math.max(0, _runner.limitSec - elapsed);
+      let cls = "";
+      if (rem <= 15) cls = "danger";
+      else if (rem <= 60) cls = "warn";
+      return { text: formatDuration(rem), cls, expired: rem === 0 };
+    }
+    return { text: formatDuration(elapsed), cls: "", expired: false };
+  }
+
+  function updateTimerBadge() {
+    const pill = document.getElementById("mock-runner-timer");
+    if (!pill || !_runner) return;
+    const t = getTimerDisplay();
+    pill.textContent = `⏱ ${t.text}`;
+    pill.className = `mock-timer ${t.cls}`.trim();
+    if (t.expired && !_isSubmitting) {
+      stopTimer();
+      toast("Time up! Mock auto-submit ho raha hai...");
+      submitRunner(true);
+    }
+  }
+
+  function startTimer() {
+    stopTimer();
+    updateTimerBadge();
+    _timerId = setInterval(updateTimerBadge, 1000);
+  }
+
+  function stopTimer() {
+    if (_timerId) {
+      clearInterval(_timerId);
+      _timerId = null;
+    }
+  }
+
+  function renderRunner(resetScroll = false) {
+    const root = document.getElementById("tp-mock-runner");
+    if (!root || !_runner) return;
+
+    const total = _runner.questions.length;
+    const idx = _runner.currentIndex;
+    const q = _runner.questions[idx];
+    const picked = isAnswered(q.id) ? _runner.responses[q.id] : -1;
+    const isMarked = !!_runner.marked[q.id];
+    const isLast = idx === total - 1;
+    const counts = computePaletteCounts();
+    const progressPct = total > 0 ? Math.round((counts.answeredTotal / total) * 100) : 0;
+    const timer = getTimerDisplay();
+
+    const prevBody = root.querySelector(".mock-runner-body");
+    const savedScroll = !resetScroll && prevBody ? prevBody.scrollTop : 0;
+
+    // Strictly NO q.difficulty, q.ans, or q.exp rendered anywhere below
+    root.innerHTML = `
+      <header class="mock-runner-header">
+        <div class="mock-runner-header-inner">
+          <button type="button" class="icon-btn" title="Exit Mock" onclick="MockUI.openExitModal()">✕</button>
+          <div class="mock-runner-title-wrap">
+            <div class="mock-runner-title">${esc(_runner.bank.chapter)}</div>
+            <div class="mock-runner-sub">${esc(getModeLabel(_runner.mode))} • Q ${idx + 1} / ${total}</div>
+          </div>
+          <span id="mock-runner-timer" class="mock-timer ${timer.cls}">⏱ ${timer.text}</span>
+          <button type="button" class="icon-btn" title="Question Palette" onclick="MockUI.openPaletteModal()">⊞</button>
+        </div>
+        <div class="mock-runner-progress">
+          <div class="mock-runner-progress-fill" style="width:${progressPct}%"></div>
+        </div>
+      </header>
+
+      <main class="mock-runner-body">
+        <div class="mock-question-card">
+          <div class="mock-q-badge-row">
+            <span class="badge badge-neutral">Question ${idx + 1} of ${total}</span>
+            ${isMarked ? `<span class="badge badge-purple">Marked for Review</span>` : ""}
+          </div>
+          <div class="mock-question-text">${esc(q.q)}</div>
+          <div>
+            ${q.options.map((opt, optIdx) => `
+              <button
+                type="button"
+                class="mock-option ${picked === optIdx ? "selected" : ""}"
+                onclick="MockUI.selectOption(${optIdx})"
+              >
+                <span class="mock-option-key">${OPT_KEYS[optIdx] || optIdx + 1}</span>
+                <span class="mock-option-text">${esc(opt)}</span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+
+        <div class="mock-runner-summary-hint">
+          <span>Answered: <strong>${counts.answeredTotal}/${total}</strong></span>
+          <span>Marked: <strong>${counts.answeredMarked + counts.markedOnly}</strong></span>
+          <button type="button" class="mock-link-btn" onclick="MockUI.openSubmitModal()">Submit Now</button>
+        </div>
+      </main>
+
+      <footer class="mock-runner-footer">
+        <div class="mock-runner-bar">
+          <button type="button" class="btn btn-sm btn-outline" onclick="MockUI.prevQuestion()" ${idx === 0 ? "disabled" : ""}>
+            ‹ Prev
+          </button>
+          <button type="button" class="btn btn-sm btn-outline" onclick="MockUI.clearCurrentResponse()" ${picked === -1 ? "disabled" : ""}>
+            Clear
+          </button>
+          <button type="button" class="btn btn-sm ${isMarked ? "mock-btn-review-active" : "btn-outline"}" onclick="MockUI.toggleMarkReview()">
+            ${isMarked ? "⚑ Marked" : "⚑ Mark"}
+          </button>
+          <button type="button" class="btn btn-sm ${isLast ? "btn-success" : "btn-primary"}" onclick="MockUI.nextOrSubmit()">
+            ${isLast ? "Submit" : "Next ›"}
+          </button>
+        </div>
+      </footer>
+    `;
+
+    const nextBody = root.querySelector(".mock-runner-body");
+    if (nextBody) {
+      nextBody.scrollTop = resetScroll ? 0 : savedScroll;
+    }
+  }
+
+  function selectOption(optIdx) {
+    if (!_runner || optIdx < 0 || optIdx > 3) return;
+    const q = _runner.questions[_runner.currentIndex];
+    _runner.responses[q.id] = optIdx;
+    _runner.visited[q.id] = true;
+    saveDraft();
+    renderRunner(false);
+  }
+
+  function clearCurrentResponse() {
+    if (!_runner) return;
+    const q = _runner.questions[_runner.currentIndex];
+    delete _runner.responses[q.id];
+    saveDraft();
+    renderRunner(false);
+  }
+
+  function toggleMarkReview() {
+    if (!_runner) return;
+    const q = _runner.questions[_runner.currentIndex];
+    if (_runner.marked[q.id]) delete _runner.marked[q.id];
+    else _runner.marked[q.id] = true;
+    saveDraft();
+    renderRunner(false);
+  }
+
+  function prevQuestion() {
+    if (!_runner || _runner.currentIndex <= 0) return;
+    _runner.currentIndex -= 1;
+    _runner.visited[_runner.questions[_runner.currentIndex].id] = true;
+    saveDraft();
+    renderRunner(true);
+  }
+
+  function nextOrSubmit() {
+    if (!_runner) return;
+    if (_runner.currentIndex < _runner.questions.length - 1) {
+      _runner.currentIndex += 1;
+      _runner.visited[_runner.questions[_runner.currentIndex].id] = true;
+      saveDraft();
+      renderRunner(true);
+    } else {
+      openSubmitModal();
+    }
+  }
+
+  function jumpToQuestion(targetIdx) {
+    if (!_runner) return;
+    if (targetIdx < 0 || targetIdx >= _runner.questions.length) return;
+    _runner.currentIndex = targetIdx;
+    _runner.visited[_runner.questions[targetIdx].id] = true;
+    window.App.closeModal();
+    saveDraft();
+    renderRunner(true);
+  }
+
+  function openPaletteModal() {
+    if (!_runner) return;
+    const counts = computePaletteCounts();
+    const btns = _runner.questions
+      .map((q, i) => {
+        const cls = getPaletteStateClass(q);
+        const cur = i === _runner.currentIndex ? "current" : "";
+        return `<button type="button" class="mock-palette-btn ${cls} ${cur}" onclick="MockUI.jumpToQuestion(${i})">${i + 1}</button>`;
+      })
+      .join("");
+
+    const bodyHtml = `
+      <div class="mock-palette-legend">
+        <span><i class="mock-dot answered"></i> Answered (${counts.answeredOnly})</span>
+        <span><i class="mock-dot answered-review"></i> Ans + Review (${counts.answeredMarked})</span>
+        <span><i class="mock-dot review"></i> Review Only (${counts.markedOnly})</span>
+        <span><i class="mock-dot not-answered"></i> Not Answered (${counts.notAnswered})</span>
+        <span><i class="mock-dot"></i> Not Visited (${counts.notVisited})</span>
+      </div>
+      <div class="mock-palette-grid">${btns}</div>
+      <div style="font-size: var(--fs-xs); color: var(--text-muted); margin-top: 12px;">
+        <strong>Ans + Review</strong> wale questions final score mein count hote hain.
+      </div>
+    `;
+
+    const footerHtml = `
+      <button class="btn btn-outline" type="button" onclick="App.closeModal()">Close</button>
+      <button class="btn btn-success" type="button" onclick="MockUI.openSubmitModal()">Submit Mock</button>
+    `;
+
+    window.App.openModal(`Question Palette (${counts.answeredTotal}/${counts.total})`, bodyHtml, footerHtml);
+  }
+
+  function openExitModal() {
+    if (!_runner) return;
+    const counts = computePaletteCounts();
+    const bodyHtml = `
+      <p style="color: var(--text); font-size: var(--fs-base);">
+        Aapne abhi tak <strong>${counts.answeredTotal} / ${counts.total}</strong> questions answer kiye hain.
+      </p>
+      <p style="color: var(--text-muted); font-size: var(--fs-xs); margin-top: 6px;">
+        <strong>Save &amp; Exit</strong> karne par timer pause hokar progress device par save rahegi — baad mein yahin se resume kar sakte ho.
+      </p>
+    `;
+
+    const footerHtml = `
+      <button class="btn btn-outline" type="button" onclick="App.closeModal()">Continue</button>
+      <button class="btn btn-danger" type="button" onclick="MockUI.discardAndExitRunner()">Discard</button>
+      <button class="btn btn-primary" type="button" onclick="MockUI.saveAndExitRunner()">Save &amp; Exit</button>
+    `;
+
+    window.App.openModal("Pause or Exit Mock?", bodyHtml, footerHtml);
+  }
+
+  function saveAndExitRunner() {
+    if (!_runner) return;
+    pauseClockSegment();
+    saveDraft();
+    window.App.closeModal();
+    unmountRunner();
+    rerenderIfActive();
+    toast("Progress saved! Mocks tab se kabhi bhi resume karein.");
+  }
+
+  function discardAndExitRunner() {
+    clearDraft();
+    window.App.closeModal();
+    unmountRunner();
+    rerenderIfActive();
+    toast("Draft discarded.");
+  }
+
+  function openSubmitModal() {
+    if (!_runner) return;
+    const counts = computePaletteCounts();
+    const t = getTimerDisplay();
+
+    const bodyHtml = `
+      <div class="mock-stat-strip" style="margin-top: 0;">
+        <div class="mock-stat-box">
+          <div class="mock-stat-val" style="color: var(--success);">${counts.answeredTotal}</div>
+          <div class="mock-stat-lbl">Answered</div>
+        </div>
+        <div class="mock-stat-box">
+          <div class="mock-stat-val" style="color: var(--warning);">${counts.unansweredTotal}</div>
+          <div class="mock-stat-lbl">Skipped</div>
+        </div>
+        <div class="mock-stat-box">
+          <div class="mock-stat-val" style="color: var(--purple);">${counts.answeredMarked}</div>
+          <div class="mock-stat-lbl">Ans + Rev</div>
+        </div>
+      </div>
+
+      ${counts.unansweredTotal > 0 ? `
+        <div class="mock-callout mock-callout-warning">
+          <strong>${counts.unansweredTotal} skipped question(s)</strong> (Marked Only milake) automatically <strong>Needs Touch 2</strong> list mein add honge.
+        </div>
+      ` : `
+        <div class="mock-callout mock-callout-success">
+          Sabhi ${counts.total} questions answered hain! Submit karke result save karein.
+        </div>
+      `}
+      <div style="font-size: var(--fs-xs); color: var(--text-muted); margin-top: 10px;">
+        Timer: <strong>${esc(t.text)}</strong>${_runner.limitSec > 0 ? " remaining" : " elapsed"}
+      </div>
+    `;
+
+    const footerHtml = `
+      <button class="btn btn-outline" type="button" onclick="App.closeModal()">Back to Test</button>
+      <button class="btn btn-success" id="mock-confirm-submit-btn" type="button" onclick="MockUI.submitRunner(false)">Confirm Submit</button>
+    `;
+
+    window.App.openModal("Submit Mock?", bodyHtml, footerHtml);
+  }
+
+  async function submitRunner(isAutoSubmit = false) {
+    if (!_runner || _isSubmitting) return;
+    _isSubmitting = true;
+    pauseClockSegment();
+    stopTimer();
+
+    const btn = document.getElementById("mock-confirm-submit-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Submitting...";
+    }
+
+    const elapsedSec = getElapsedSec();
+    const { bank, mode, questions, responses } = _runner;
+    const subsetIds = questions.map((q) => q.id);
+
+    try {
+      const result = await window.MockService.submitMockAttempt(bank, responses, elapsedSec, {
+        mode,
+        questionSubsetIds: mode === "full" ? null : subsetIds
+      });
+
+      clearDraft();
+      window.App.closeModal();
+      unmountRunner();
+      rerenderIfActive();
+      openReceiptModal(bank, result, isAutoSubmit);
+    } catch (err) {
+      console.error("submitMockAttempt error:", err);
+      resumeClockSegment();
+      if (!_timerId) startTimer();
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Confirm Submit";
+      }
+      toast(`Submit error: ${err.message || err}`);
+    } finally {
+      _isSubmitting = false;
+    }
+  }
+
+  // Temporary completion receipt for Step 3 (Step 4 replaces this with full Breakdown & Solution Review)
+  function openReceiptModal(bank, result, isAutoSubmit) {
+    const { summary, savedRemote } = result;
+    const bodyHtml = `
+      <div style="margin-bottom: 10px;">
+        <div style="font-size: var(--fs-md); font-weight: 700; color: var(--text);">${esc(bank.chapter)}</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
+          <span class="badge badge-neutral">${esc(getModeLabel(summary.mode))}</span>
+          <span class="badge ${summary.weakFlag ? "badge-warning" : "badge-success"}">${esc(summary.statusLabel)}</span>
+          ${isAutoSubmit ? `<span class="badge badge-danger">Auto-submitted</span>` : ""}
+        </div>
+      </div>
+
+      <div class="mock-stat-strip">
+        <div class="mock-stat-box">
+          <div class="mock-stat-val" style="color: var(--primary);">${summary.lastScore}/${summary.totalQuestions}</div>
+          <div class="mock-stat-lbl">Score (${summary.scorePct}%)</div>
+        </div>
+        <div class="mock-stat-box">
+          <div class="mock-stat-val" style="color: var(--success);">${summary.accuracy}%</div>
+          <div class="mock-stat-lbl">Accuracy</div>
+        </div>
+        <div class="mock-stat-box">
+          <div class="mock-stat-val" style="color: var(--text);">${formatDuration(summary.timeTakenSec)}</div>
+          <div class="mock-stat-lbl">Time</div>
+        </div>
+      </div>
+
+      <div style="font-size: var(--fs-sm); color: var(--text-secondary); display:flex; flex-wrap:wrap; gap:10px; margin-bottom: 8px;">
+        <span>Correct: <strong style="color: var(--success);">${summary.correct}</strong></span>
+        <span>Wrong: <strong style="color: var(--danger);">${summary.wrong}</strong></span>
+        <span>Skipped: <strong style="color: var(--warning);">${summary.skipped}</strong></span>
+      </div>
+
+      ${!savedRemote ? `
+        <div class="mock-callout mock-callout-warning">
+          Offline / network issue — result device par safe hai, internet aate hi auto-sync ho jaayega.
+        </div>
+      ` : `
+        <div class="mock-callout mock-callout-success">
+          Result cloud par sync ho gaya (${summary.weakReasons.length ? esc(summary.weakReasons.join(" • ")) : "No weak questions"}).
+        </div>
+      `}
+
+      <div class="mock-callout mock-callout-info">
+        <strong>Step 4 next:</strong> Difficulty Breakdown (Easy/Moderate/Hard), Answer &amp; Explanation Review, aur one-tap Weak Re-attempt screen agle step mein judegi.
+      </div>
+    `;
+
+    const footerHtml = `
+      <button class="btn btn-primary" type="button" onclick="MockUI.closeReceiptAndExit()">Done</button>
+    `;
+
+    window.App.openModal("Mock Submitted!", bodyHtml, footerHtml);
+  }
+
+  function closeReceiptAndExit() {
+    window.App.closeModal();
+    rerenderIfActive();
   }
 
   window.MockUI = {
@@ -709,6 +1514,22 @@
     saveImportedBank,
     openDeleteModal,
     confirmDelete,
-    launchMock
+    launchMock,
+    setLaunchTimerMode,
+    confirmStartRunner,
+    resumeDraft,
+    selectOption,
+    clearCurrentResponse,
+    toggleMarkReview,
+    prevQuestion,
+    nextOrSubmit,
+    jumpToQuestion,
+    openPaletteModal,
+    openExitModal,
+    saveAndExitRunner,
+    discardAndExitRunner,
+    openSubmitModal,
+    submitRunner,
+    closeReceiptAndExit
   };
 })();
