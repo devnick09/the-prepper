@@ -1,10 +1,12 @@
-const CACHE_NAME = "the-prepper-cache-v1";
+const CACHE_NAME = "the-prepper-cache-v2";
 const ASSETS = [
   "./",
   "./index.html",
   "./style.css",
   "./syllabus-data.js",
+  "./firebase-sync.js",
   "./notifications.js",
+  "./mock-service.js",
   "./app.js",
   "./manifest.json"
 ];
@@ -27,8 +29,11 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  const reqUrl = new URL(event.request.url);
+  if (reqUrl.origin !== self.location.origin) return;
+
   event.respondWith(
-    caches.match(event.request).then((cached) => {
+    caches.match(event.request, { ignoreSearch: true }).then((cached) => {
       return cached || fetch(event.request).catch(() => caches.match("./index.html"));
     })
   );
