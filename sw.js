@@ -1,4 +1,4 @@
-const CACHE_NAME = "the-prepper-cache-v3";
+const CACHE_NAME = "the-prepper-cache-v4";
 const ASSETS = [
   "./",
   "./index.html",
