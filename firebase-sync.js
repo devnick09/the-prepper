@@ -242,6 +242,9 @@
       }
       await auth.signOut();
       clearAppLocalData();
+      if (window.MockService && typeof window.MockService.clearUserCache === "function") {
+        window.MockService.clearUserCache();
+      }
       window.location.reload();
     };
   }
@@ -260,6 +263,10 @@
     if (appBooted) return;
     appBooted = true;
     await loadScript("./notifications.js?v=6");
+    await loadScript("./mock-service.js?v=1");
+    if (window.MockService && typeof window.MockService.init === "function") {
+      window.MockService.init({ db, auth, user: currentUser });
+    }
     await loadScript("./app.js?v=6");
     setTimeout(() => scheduleCloudPush(), 1000);
   }
