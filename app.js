@@ -22,6 +22,9 @@ window.App = {
     document.documentElement.setAttribute("data-theme", this.state.theme || "light");
     window.NotificationManager.init(this.state.settings);
     this.updateDueBadge();
+    if (window.MockUI && typeof window.MockUI.updateWeakBadge === "function") {
+      window.MockUI.updateWeakBadge();
+    }
     this.render();
 
     const { due, overdue } = this.getDueBuckets();
@@ -240,6 +243,9 @@ window.App = {
       btn.classList.toggle("active", btn.dataset.tab === tab);
     });
     this.render();
+    if (tab === "mocks" && window.MockUI && typeof window.MockUI.onTabEnter === "function") {
+      window.MockUI.onTabEnter();
+    }
   },
 
   toggleTheme() {
@@ -250,7 +256,7 @@ window.App = {
 
   handleSearch(val) {
     this.searchQuery = val.trim().toLowerCase();
-    if (this.searchQuery && this.currentTab !== "syllabus") {
+    if (this.searchQuery && this.currentTab !== "syllabus" && this.currentTab !== "mocks") {
       this.switchTab("syllabus");
     } else {
       this.render();
@@ -263,6 +269,11 @@ window.App = {
 
     if (this.currentTab === "today") root.innerHTML = this.renderTodayView();
     else if (this.currentTab === "syllabus") root.innerHTML = this.renderSyllabusView();
+    else if (this.currentTab === "mocks") {
+      root.innerHTML = window.MockUI
+        ? window.MockUI.renderView()
+        : `<div class="card"><p style="color:var(--text-muted);">Mock module load ho raha hai...</p></div>`;
+    }
     else if (this.currentTab === "stats") root.innerHTML = this.renderStatsView();
     else if (this.currentTab === "settings") root.innerHTML = this.renderSettingsView();
   },
