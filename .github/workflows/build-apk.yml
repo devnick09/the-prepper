@@ -29,9 +29,10 @@ jobs:
 
       - name: Prepare www web bundle
         run: |
-          mkdir -p www
+          mkdir -p www/assets
           cp index.html style.css manifest.json app.js syllabus-data.js notifications.js firebase-sync.js mock-service.js mock-ui.js www/
           [ -f sw.js ] && cp sw.js www/ || true
+          [ -f assets/icon.png ] && cp assets/icon.png www/assets/icon.png || true
 
       - name: Install Capacitor dependencies
         run: npm install --legacy-peer-deps
@@ -118,7 +119,22 @@ jobs:
             ];
             fs.writeFileSync(mainActivityPath, javaLines.join("\n"), "utf8");
           '
-          npx cap sync android
+
+      - name: Generate Android app icon from assets/icon.png
+        run: |
+          if [ -f assets/icon.png ]; then
+            file assets/icon.png
+            npx --yes @capacitor/assets generate --android \
+              --iconBackgroundColor '#ffffff' \
+              --iconBackgroundColorDark '#111827' \
+              --splashBackgroundColor '#ffffff' \
+              --splashBackgroundColorDark '#111827'
+          else
+            echo "assets/icon.png not found — skipping custom icon generation."
+          fi
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
 
       - name: Ensure persistent signing keystore
         run: |
