@@ -1,5 +1,7 @@
 (function () {
   const SESSION_KEY = "tp_mock_cache_session_v1";
+  const REVIEW_KEY = "tp_mock_cache_review_v1";
+  const MAX_REVIEW_CACHE = 40;
   const OPT_KEYS = ["A", "B", "C", "D"];
 
   const SAMPLE_JSON = JSON.stringify(
@@ -43,6 +45,10 @@
   let _isSubmitting = false;
   let _visibilityBound = false;
 
+  // Step 4 Summary / Review state
+  let _summaryCtx = null; // { bank, snapshot, savedRemote, isCloudFallback }
+  let _reviewFilter = "all"; // all | wrong | skipped | touch2 | correct
+
   function esc(str) {
     return String(str === undefined || str === null ? "" : str)
       .replace(/&/g, "&amp;")
@@ -78,11 +84,48 @@
     return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
   }
 
+  function formatAvgTime(elapsedSec, totalQuestions) {
+    if (!totalQuestions || elapsedSec === undefined || elapsedSec === null) return "-";
+    const avg = Math.round(Math.max(0, Number(elapsedSec) || 0) / totalQuestions);
+    return avg >= 60 ? formatDuration(avg) : `${avg}s`;
+  }
+
+  function isValidOpt(val) {
+    return Number.isInteger(val) && val >= 0 && val <= 3;
+  }
+
+  function normalizeDifficulty(diff) {
+    const d = String(diff || "").trim().toLowerCase();
+    if (d === "easy") return "easy";
+    if (d === "hard") return "hard";
+    return "moderate";
+  }
+
+  function getDifficultyLabel(diff) {
+    const d = normalizeDifficulty(diff);
+    if (d === "easy") return "Easy";
+    if (d === "hard") return "Hard";
+    return "Moderate";
+  }
+
+  function getDifficultyBadgeClass(diff) {
+    const d = normalizeDifficulty(diff);
+    if (d === "easy") return "badge-success";
+    if (d === "hard") return "badge-danger";
+    return "badge-warning";
+  }
+
   function getModeLabel(mode) {
     if (mode === "touch2_only") return "Touch 2 Retry";
     if (mode === "wrong_only") return "Wrong Only";
     if (mode === "skipped_only") return "Skipped Only";
     return "Full Mock";
+  }
+
+  function getAccColor(pct) {
+    if (pct >= 80) return "var(--success)";
+    if (pct >= 50) return "var(--warning)";
+    return "var(--danger)";
   }
 
   // ---- Draft Session Storage (under tp_mock_cache_, ignored by firebase-sync.js) ----
@@ -108,10 +151,7 @@
 
   function getDraftAnsweredCount(draft) {
     if (!draft || !draft.responses) return 0;
-    return draft.questionIds.filter((id) => {
-      const v = draft.responses[id];
-      return Number.isInteger(v) && v >= 0 && v <= 3;
-    }).length;
+    return draft.questionIds.filter((id) => isValidOpt(draft.responses[id])).length;
   }
 
   function getElapsedSec() {
@@ -163,6 +203,69 @@
     try {
       localStorage.removeItem(SESSION_KEY);
     } catch (e) {}
+  }
+
+  // ---- Local Last-Review Snapshot Cache (under tp_mock_cache_, ignored by firebase-sync.js) ----
+
+  function readReviewMap() {
+    try {
+      const raw = localStorage.getItem(REVIEW_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function writeReviewMap(map) {
+    try {
+      localStorage.setItem(REVIEW_KEY, JSON.stringify(map));
+    } catch (e) {
+      // Quota fallback — skip caching snapshot
+    }
+  }
+
+  function saveReviewSnapshot(snapshot) {
+    const uid = getCurrentUid();
+    if (!uid || !snapshot || !snapshot.bankKey) return;
+    const map = readReviewMap();
+    const key = `${uid}::${snapshot.bankKey}`;
+    map[key] = { ...snapshot, ownerUid: uid, savedAt: Date.now() };
+
+    const entries = Object.entries(map);
+    if (entries.length > MAX_REVIEW_CACHE) {
+      entries
+        .sort((a, b) => (a[1].savedAt || 0) - (b[1].savedAt || 0))
+        .slice(0, entries.length - MAX_REVIEW_CACHE)
+        .forEach(([oldKey]) => {
+          delete map[oldKey];
+        });
+    }
+    writeReviewMap(map);
+  }
+
+  function readReviewSnapshot(bankKey, contentHash = null) {
+    const uid = getCurrentUid();
+    if (!uid || !bankKey) return null;
+    const map = readReviewMap();
+    const snap = map[`${uid}::${bankKey}`];
+    if (!snap || snap.ownerUid !== uid) return null;
+    if (contentHash && snap.contentHash && snap.contentHash !== contentHash) return null;
+    if (!Array.isArray(snap.questionIds) || !snap.responses || typeof snap.responses !== "object") {
+      return null;
+    }
+    return snap;
+  }
+
+  function deleteReviewSnapshot(bankKey) {
+    const uid = getCurrentUid();
+    if (!uid || !bankKey) return;
+    const map = readReviewMap();
+    const key = `${uid}::${bankKey}`;
+    if (Object.prototype.hasOwnProperty.call(map, key)) {
+      delete map[key];
+      writeReviewMap(map);
+    }
   }
 
   // ---- Dashboard Helpers (Step 2) ----
@@ -299,11 +402,12 @@
   function renderBankCard(row) {
     const st = row.status;
     const attempt = st.attempt;
+    const hasAttempt = !!(attempt && attempt.lastScore !== undefined);
     const draft = readDraftForBank(row.bankKey, row.contentHash);
     const draftDone = draft ? getDraftAnsweredCount(draft) : 0;
 
     let statusBadge = `<span class="badge badge-neutral">Not Attempted</span>`;
-    if (attempt && attempt.lastScore !== undefined) {
+    if (hasAttempt) {
       statusBadge = st.isWeak
         ? `<span class="badge badge-warning">Needs Touch 2 (${st.touch2Count})</span>`
         : `<span class="badge badge-success">Strong</span>`;
@@ -337,9 +441,14 @@
           <button class="btn btn-sm btn-primary" data-bank-key="${esc(row.bankKey)}" onclick="MockUI.launchMock(this.dataset.bankKey, 'full')">
             ${draft ? "↻ Start Fresh" : "▶ Take Mock"}
           </button>
+          ${hasAttempt ? `
+            <button class="btn btn-sm btn-outline" data-bank-key="${esc(row.bankKey)}" onclick="MockUI.openLastReview(this.dataset.bankKey)">
+              📊 Review
+            </button>
+          ` : ""}
           ${st.touch2Count > 0 ? `
             <button class="btn btn-sm btn-warning" data-bank-key="${esc(row.bankKey)}" onclick="MockUI.launchMock(this.dataset.bankKey, 'touch2_only')">
-              ↻ Review Weak (${st.touch2Count})
+              ↻ Weak (${st.touch2Count})
             </button>
           ` : ""}
           <button class="btn btn-sm btn-outline" data-bank-key="${esc(row.bankKey)}" onclick="MockUI.openDeleteModal(this.dataset.bankKey)">
@@ -688,7 +797,7 @@
 
     const counts = { easy: 0, moderate: 0, hard: 0 };
     res.normalized.questions.forEach((item) => {
-      counts[item.difficulty] = (counts[item.difficulty] || 0) + 1;
+      counts[normalizeDifficulty(item.difficulty)] = (counts[normalizeDifficulty(item.difficulty)] || 0) + 1;
     });
     const kb = Math.max(1, Math.round((res.bytes || 0) / 1024));
     const existing = window.MockService.getBankIndex()[res.normalized.bankKey];
@@ -802,6 +911,7 @@
       await window.MockService.deleteMockBank(bankKey, { deleteAttempt: !!deleteAttempt });
       const activeDraft = readDraftForBank(bankKey);
       if (activeDraft) clearDraft();
+      if (deleteAttempt) deleteReviewSnapshot(bankKey);
       window.App.closeModal();
       rerenderIfActive();
       toast(deleteAttempt ? "Bank aur result dono delete ho gaye." : "Bank delete ho gaya.");
@@ -934,6 +1044,7 @@
 
     clearDraft();
     window.App.closeModal();
+    unmountSummary();
 
     const firstId = questions[0].id;
     _runner = {
@@ -993,6 +1104,8 @@
     const visited = draft.visited && typeof draft.visited === "object" ? { ...draft.visited } : {};
     visited[questions[safeIndex].id] = true;
 
+    unmountSummary();
+
     _runner = {
       bank,
       mode: draft.mode || "full",
@@ -1013,8 +1126,7 @@
 
   function isAnswered(qId) {
     if (!_runner) return false;
-    const v = _runner.responses[qId];
-    return Number.isInteger(v) && v >= 0 && v <= 3;
+    return isValidOpt(_runner.responses[qId]);
   }
 
   function computePaletteCounts() {
@@ -1076,7 +1188,7 @@
     stopTimer();
     const el = document.getElementById("tp-mock-runner");
     if (el) el.remove();
-    document.body.style.overflow = "";
+    if (!_summaryCtx) document.body.style.overflow = "";
     _runner = null;
   }
 
@@ -1155,7 +1267,7 @@
     const prevBody = root.querySelector(".mock-runner-body");
     const savedScroll = !resetScroll && prevBody ? prevBody.scrollTop : 0;
 
-    // Strictly NO q.difficulty, q.ans, or q.exp rendered anywhere below
+    // Strictly NO q.difficulty, q.ans, or q.exp rendered anywhere during live test
     root.innerHTML = `
       <header class="mock-runner-header">
         <div class="mock-runner-header-inner">
@@ -1379,7 +1491,7 @@
         </div>
       ` : `
         <div class="mock-callout mock-callout-success">
-          Sabhi ${counts.total} questions answered hain! Submit karke result save karein.
+          Sabhi ${counts.total} questions answered hain! Submit karke result aur solutions dekhein.
         </div>
       `}
       <div style="font-size: var(--fs-xs); color: var(--text-muted); margin-top: 10px;">
@@ -1408,20 +1520,34 @@
     }
 
     const elapsedSec = getElapsedSec();
-    const { bank, mode, questions, responses } = _runner;
+    const { bank, mode, questions } = _runner;
+    const responsesCopy = { ..._runner.responses };
     const subsetIds = questions.map((q) => q.id);
 
     try {
-      const result = await window.MockService.submitMockAttempt(bank, responses, elapsedSec, {
+      const result = await window.MockService.submitMockAttempt(bank, responsesCopy, elapsedSec, {
         mode,
         questionSubsetIds: mode === "full" ? null : subsetIds
       });
+
+      const snapshot = {
+        bankKey: bank.bankKey,
+        contentHash: bank.contentHash || "",
+        mode,
+        questionIds: subsetIds,
+        responses: responsesCopy,
+        elapsedSec,
+        isAutoSubmit: !!isAutoSubmit,
+        savedRemote: !!result.savedRemote,
+        summary: result.summary || null
+      };
+      saveReviewSnapshot(snapshot);
 
       clearDraft();
       window.App.closeModal();
       unmountRunner();
       rerenderIfActive();
-      openReceiptModal(bank, result, isAutoSubmit);
+      openSummaryScreen(bank, snapshot, !!result.savedRemote, false);
     } catch (err) {
       console.error("submitMockAttempt error:", err);
       resumeClockSegment();
@@ -1436,65 +1562,491 @@
     }
   }
 
-  // Temporary completion receipt for Step 3 (Step 4 replaces this with full Breakdown & Solution Review)
-  function openReceiptModal(bank, result, isAutoSubmit) {
-    const { summary, savedRemote } = result;
-    const bodyHtml = `
-      <div style="margin-bottom: 10px;">
-        <div style="font-size: var(--fs-md); font-weight: 700; color: var(--text);">${esc(bank.chapter)}</div>
-        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
-          <span class="badge badge-neutral">${esc(getModeLabel(summary.mode))}</span>
-          <span class="badge ${summary.weakFlag ? "badge-warning" : "badge-success"}">${esc(summary.statusLabel)}</span>
-          ${isAutoSubmit ? `<span class="badge badge-danger">Auto-submitted</span>` : ""}
-        </div>
-      </div>
+  // ---- Step 4: Detailed Summary, Difficulty Breakdown & Solution Review ----
 
-      <div class="mock-stat-strip">
-        <div class="mock-stat-box">
-          <div class="mock-stat-val" style="color: var(--primary);">${summary.lastScore}/${summary.totalQuestions}</div>
-          <div class="mock-stat-lbl">Score (${summary.scorePct}%)</div>
-        </div>
-        <div class="mock-stat-box">
-          <div class="mock-stat-val" style="color: var(--success);">${summary.accuracy}%</div>
-          <div class="mock-stat-lbl">Accuracy</div>
-        </div>
-        <div class="mock-stat-box">
-          <div class="mock-stat-val" style="color: var(--text);">${formatDuration(summary.timeTakenSec)}</div>
-          <div class="mock-stat-lbl">Time</div>
-        </div>
-      </div>
+  function computeRunAnalysis(bank, snapshot, chapterAttempt, isCloudFallback) {
+    const qMap = {};
+    bank.questions.forEach((q) => { qMap[q.id] = q; });
 
-      <div style="font-size: var(--fs-sm); color: var(--text-secondary); display:flex; flex-wrap:wrap; gap:10px; margin-bottom: 8px;">
-        <span>Correct: <strong style="color: var(--success);">${summary.correct}</strong></span>
-        <span>Wrong: <strong style="color: var(--danger);">${summary.wrong}</strong></span>
-        <span>Skipped: <strong style="color: var(--warning);">${summary.skipped}</strong></span>
-      </div>
+    const orderedQuestions = !isCloudFallback && snapshot && Array.isArray(snapshot.questionIds)
+      ? snapshot.questionIds.map((id) => qMap[id]).filter(Boolean)
+      : bank.questions.slice();
 
-      ${!savedRemote ? `
-        <div class="mock-callout mock-callout-warning">
-          Offline / network issue — result device par safe hai, internet aate hi auto-sync ho jaayega.
-        </div>
-      ` : `
-        <div class="mock-callout mock-callout-success">
-          Result cloud par sync ho gaya (${summary.weakReasons.length ? esc(summary.weakReasons.join(" • ")) : "No weak questions"}).
-        </div>
-      `}
+    const wrongSet = new Set(Array.isArray(chapterAttempt.wrongIds) ? chapterAttempt.wrongIds : []);
+    const skippedSet = new Set(Array.isArray(chapterAttempt.skippedIds) ? chapterAttempt.skippedIds : []);
 
-      <div class="mock-callout mock-callout-info">
-        <strong>Step 4 next:</strong> Difficulty Breakdown (Easy/Moderate/Hard), Answer &amp; Explanation Review, aur one-tap Weak Re-attempt screen agle step mein judegi.
-      </div>
-    `;
+    const diff = {
+      easy: { label: "Easy", total: 0, attempted: 0, correct: 0, wrong: 0, skipped: 0, accPct: null },
+      moderate: { label: "Moderate", total: 0, attempted: 0, correct: 0, wrong: 0, skipped: 0, accPct: null },
+      hard: { label: "Hard", total: 0, attempted: 0, correct: 0, wrong: 0, skipped: 0, accPct: null }
+    };
 
-    const footerHtml = `
-      <button class="btn btn-primary" type="button" onclick="MockUI.closeReceiptAndExit()">Done</button>
-    `;
+    let correct = 0;
+    let wrong = 0;
+    let skipped = 0;
 
-    window.App.openModal("Mock Submitted!", bodyHtml, footerHtml);
+    const items = orderedQuestions.map((q, idx) => {
+      const level = normalizeDifficulty(q.difficulty);
+      diff[level].total += 1;
+
+      if (!isCloudFallback && snapshot && snapshot.responses) {
+        const picked = snapshot.responses[q.id];
+        const answered = isValidOpt(picked);
+        let status = "skipped";
+        if (answered && picked === q.ans) {
+          status = "correct";
+          correct += 1;
+          diff[level].attempted += 1;
+          diff[level].correct += 1;
+        } else if (answered) {
+          status = "wrong";
+          wrong += 1;
+          diff[level].attempted += 1;
+          diff[level].wrong += 1;
+        } else {
+          skipped += 1;
+          diff[level].skipped += 1;
+        }
+        return { q, num: idx + 1, level, status, picked: answered ? picked : -1 };
+      }
+
+      // Cloud fallback: no exact picked option map on this device
+      let status = "not-weak";
+      if (wrongSet.has(q.id)) {
+        status = "wrong";
+        wrong += 1;
+      } else if (skippedSet.has(q.id)) {
+        status = "skipped";
+        skipped += 1;
+      } else {
+        status = "correct";
+        correct += 1;
+      }
+      return { q, num: idx + 1, level, status, picked: -1 };
+    });
+
+    ["easy", "moderate", "hard"].forEach((k) => {
+      diff[k].accPct = diff[k].attempted > 0
+        ? Math.round((diff[k].correct / diff[k].attempted) * 100)
+        : null;
+    });
+
+    const total = orderedQuestions.length;
+    const attempted = correct + wrong;
+    const scorePct = total > 0 ? Math.round((correct / total) * 100) : 0;
+    const accuracy = attempted > 0 ? Math.round((correct / attempted) * 100) : 0;
+
+    return {
+      total,
+      attempted,
+      correct,
+      wrong,
+      skipped,
+      scorePct,
+      accuracy,
+      diff,
+      items
+    };
   }
 
-  function closeReceiptAndExit() {
-    window.App.closeModal();
+  async function openLastReview(bankKey) {
+    if (!hasService()) return toast("Mock service abhi ready nahi hai.");
+    let bank;
+    try {
+      bank = await window.MockService.getMockBank(bankKey);
+    } catch (e) {
+      toast("Bank load nahi ho paaya — internet check karein.");
+      return;
+    }
+    if (!bank || !Array.isArray(bank.questions) || bank.questions.length === 0) {
+      toast("Bank questions nahi mile.");
+      return;
+    }
+
+    const snap = readReviewSnapshot(bankKey, bank.contentHash);
+    if (snap) {
+      openSummaryScreen(bank, snap, snap.savedRemote !== false, false);
+    } else {
+      openSummaryScreen(bank, null, true, true);
+    }
+  }
+
+  function openSummaryScreen(bank, snapshot, savedRemote, isCloudFallback) {
+    _summaryCtx = {
+      bank,
+      snapshot,
+      savedRemote: !!savedRemote,
+      isCloudFallback: !!isCloudFallback
+    };
+    _reviewFilter = "all";
+
+    let el = document.getElementById("tp-mock-summary");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "tp-mock-summary";
+      el.className = "mock-runner-overlay";
+      document.body.appendChild(el);
+    }
+    document.body.style.overflow = "hidden";
+    renderSummaryOverlay(true);
+  }
+
+  function unmountSummary() {
+    const el = document.getElementById("tp-mock-summary");
+    if (el) el.remove();
+    _summaryCtx = null;
+    if (!_runner) document.body.style.overflow = "";
+  }
+
+  function closeSummary() {
+    unmountSummary();
     rerenderIfActive();
+  }
+
+  function setReviewFilter(mode) {
+    _reviewFilter = mode;
+    renderSummaryOverlay(false);
+  }
+
+  function reattemptFromSummary(bankKey, mode) {
+    launchMock(bankKey, mode);
+  }
+
+  function renderDifficultyTable(analysis, isCloudFallback) {
+    const rows = ["easy", "moderate", "hard"].map((k) => {
+      const d = analysis.diff[k];
+      const badgeCls = getDifficultyBadgeClass(k);
+      const accCell = isCloudFallback
+        ? `<span style="color: var(--text-muted);">-</span>`
+        : d.accPct === null
+          ? `<span style="color: var(--text-muted);">-</span>`
+          : `<strong style="color: ${getAccColor(d.accPct)};">${d.accPct}%</strong>`;
+      return `
+        <tr>
+          <td><span class="badge ${badgeCls}">${d.label}</span></td>
+          <td>${d.total}</td>
+          <td style="color: var(--success); font-weight: 600;">${isCloudFallback ? "-" : d.correct}</td>
+          <td style="color: var(--danger); font-weight: 600;">${isCloudFallback ? "-" : d.wrong}</td>
+          <td style="color: var(--warning); font-weight: 600;">${isCloudFallback ? "-" : d.skipped}</td>
+          <td>${accCell}</td>
+        </tr>
+      `;
+    }).join("");
+
+    const totalAccCell = isCloudFallback
+      ? `<span style="color: var(--text-muted);">-</span>`
+      : `<strong style="color: ${getAccColor(analysis.accuracy)};">${analysis.accuracy}%</strong>`;
+
+    return `
+      <div class="chart-wrap">
+        <table class="data-table mock-diff-table">
+          <thead>
+            <tr>
+              <th>Level</th>
+              <th>Total</th>
+              <th>Right</th>
+              <th>Wrong</th>
+              <th>Skip</th>
+              <th>Acc %</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+            <tr class="mock-diff-total-row">
+              <td><strong>Total</strong></td>
+              <td><strong>${analysis.total}</strong></td>
+              <td style="color: var(--success);"><strong>${isCloudFallback ? "-" : analysis.correct}</strong></td>
+              <td style="color: var(--danger);"><strong>${isCloudFallback ? "-" : analysis.wrong}</strong></td>
+              <td style="color: var(--warning);"><strong>${isCloudFallback ? "-" : analysis.skipped}</strong></td>
+              <td>${totalAccCell}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderReviewQuestionCard(item, isCloudFallback) {
+    const q = item.q;
+    const diffBadge = `<span class="badge ${getDifficultyBadgeClass(item.level)}">${getDifficultyLabel(item.level)}</span>`;
+
+    let statusBadge = "";
+    if (item.status === "correct") {
+      statusBadge = isCloudFallback
+        ? `<span class="badge badge-success">✓ Cleared</span>`
+        : `<span class="badge badge-success">✓ Correct</span>`;
+    } else if (item.status === "wrong") {
+      statusBadge = `<span class="badge badge-danger">✕ Wrong</span>`;
+    } else {
+      statusBadge = `<span class="badge badge-warning">⏭ Skipped</span>`;
+    }
+
+    const expText = typeof q.exp === "string" ? q.exp.trim() : "";
+
+    return `
+      <div class="mock-review-card status-${item.status}">
+        <div class="mock-q-badge-row">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span class="badge badge-neutral">Q${item.num}</span>
+            ${diffBadge}
+          </div>
+          ${statusBadge}
+        </div>
+        <div class="mock-question-text" style="margin-bottom: 11px;">${esc(q.q)}</div>
+        <div class="mock-review-options">
+          ${q.options.map((opt, optIdx) => {
+            const isCorrectOpt = optIdx === q.ans;
+            const isPickedOpt = !isCloudFallback && item.picked === optIdx;
+            let cls = "mock-review-option";
+            let tag = "";
+            if (isCorrectOpt) {
+              cls += " is-correct";
+              tag = isPickedOpt
+                ? `<span class="mock-opt-tag ok">✓ Your Pick</span>`
+                : `<span class="mock-opt-tag ok">✓ Answer</span>`;
+            } else if (isPickedOpt) {
+              cls += " is-wrong";
+              tag = `<span class="mock-opt-tag bad">✕ Your Pick</span>`;
+            }
+            return `
+              <div class="${cls}">
+                <span class="mock-option-key">${OPT_KEYS[optIdx] || optIdx + 1}</span>
+                <span class="mock-option-text">${esc(opt)}</span>
+                ${tag}
+              </div>
+            `;
+          }).join("")}
+        </div>
+        ${expText ? `
+          <div class="mock-review-exp">
+            <div class="mock-review-exp-title">💡 Explanation</div>
+            <div class="mock-review-exp-body">${esc(expText)}</div>
+          </div>
+        ` : `
+          <div class="mock-review-exp is-empty">
+            Explanation is question ke JSON mein nahi diya gaya tha.
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderSummaryOverlay(resetScroll = false) {
+    const root = document.getElementById("tp-mock-summary");
+    if (!root || !_summaryCtx) return;
+
+    const { bank, snapshot, savedRemote, isCloudFallback } = _summaryCtx;
+    const chStatus = window.MockService.getChapterStatus(bank.bankKey);
+    const chAttempt = chStatus.attempt || {};
+    const runSummary = snapshot && snapshot.summary ? snapshot.summary : null;
+    const analysis = computeRunAnalysis(bank, snapshot, chAttempt, isCloudFallback);
+
+    const displayScore = isCloudFallback
+      ? (chAttempt.lastScore !== undefined ? `${chAttempt.lastScore}/${chAttempt.totalQuestions || bank.questions.length}` : "-")
+      : `${analysis.correct}/${analysis.total}`;
+    const displayScorePct = isCloudFallback
+      ? (chAttempt.totalQuestions ? Math.round(((chAttempt.lastScore || 0) / chAttempt.totalQuestions) * 100) : 0)
+      : analysis.scorePct;
+    const displayAcc = isCloudFallback
+      ? (chAttempt.accuracy !== undefined ? `${chAttempt.accuracy}%` : "-")
+      : `${analysis.accuracy}%`;
+    const displayTimeSec = isCloudFallback
+      ? (chAttempt.timeTakenSec !== undefined ? chAttempt.timeTakenSec : null)
+      : snapshot.elapsedSec;
+    const modeLabel = isCloudFallback
+      ? "Last Attempt"
+      : getModeLabel(snapshot.mode || (runSummary && runSummary.mode) || "full");
+
+    const isWeakNow = !!chStatus.isWeak;
+    const statusLabel = isWeakNow ? `Needs Touch 2 (${chStatus.touch2Count})` : "Strong";
+    const weakReasons = Array.isArray(chAttempt.weakReasons) && chAttempt.weakReasons.length
+      ? chAttempt.weakReasons
+      : (runSummary && Array.isArray(runSummary.weakReasons) ? runSummary.weakReasons : []);
+
+    // Live chapter-level IDs so button counts always match what launchMock loads
+    const chWrongIds = Array.isArray(chAttempt.wrongIds) ? chAttempt.wrongIds : [];
+    const chSkippedIds = Array.isArray(chAttempt.skippedIds) ? chAttempt.skippedIds : [];
+    const chTouch2Ids = Array.isArray(chAttempt.touch2Ids)
+      ? chAttempt.touch2Ids
+      : [...new Set([...chWrongIds, ...chSkippedIds])];
+
+    const cRight = analysis.items.filter((i) => i.status === "correct").length;
+    const cWrong = analysis.items.filter((i) => i.status === "wrong").length;
+    const cSkip = analysis.items.filter((i) => i.status === "skipped").length;
+    const cTouch2 = cWrong + cSkip;
+
+    const filteredItems = analysis.items.filter((i) => {
+      if (_reviewFilter === "wrong") return i.status === "wrong";
+      if (_reviewFilter === "skipped") return i.status === "skipped";
+      if (_reviewFilter === "touch2") return i.status === "wrong" || i.status === "skipped";
+      if (_reviewFilter === "correct") return i.status === "correct";
+      return true;
+    });
+
+    const pctRight = analysis.total ? (analysis.correct / analysis.total) * 100 : 0;
+    const pctWrong = analysis.total ? (analysis.wrong / analysis.total) * 100 : 0;
+    const pctSkip = Math.max(0, 100 - pctRight - pctWrong);
+
+    const prevBody = root.querySelector(".mock-runner-body");
+    const savedScroll = !resetScroll && prevBody ? prevBody.scrollTop : 0;
+
+    root.innerHTML = `
+      <header class="mock-runner-header">
+        <div class="mock-runner-header-inner">
+          <button type="button" class="icon-btn" title="Back to Mocks" onclick="MockUI.closeSummary()">←</button>
+          <div class="mock-runner-title-wrap">
+            <div class="mock-runner-title">${esc(bank.chapter)}</div>
+            <div class="mock-runner-sub">${esc(modeLabel)} • Summary &amp; Solutions</div>
+          </div>
+          <span class="badge ${isWeakNow ? "badge-warning" : "badge-success"}">${isWeakNow ? "Touch 2" : "Strong"}</span>
+        </div>
+      </header>
+
+      <main class="mock-runner-body">
+        <!-- Hero Score Card -->
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap;">
+            <div>
+              <div class="kpi-label">Score Summary</div>
+              <div style="font-size: var(--fs-xl); font-weight: 700; color: var(--primary); margin-top: 2px; font-variant-numeric: tabular-nums;">
+                ${esc(displayScore)} <span style="font-size: var(--fs-sm); color: var(--text-muted); font-weight: 600;">(${displayScorePct}%)</span>
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              ${snapshot && snapshot.isAutoSubmit ? `<span class="badge badge-danger">Auto-submitted</span>` : ""}
+              <span class="badge ${isWeakNow ? "badge-warning" : "badge-success"}">${esc(statusLabel)}</span>
+            </div>
+          </div>
+
+          <div class="mock-stat-strip" style="margin-top: 12px;">
+            <div class="mock-stat-box">
+              <div class="mock-stat-val" style="color: ${getAccColor(isCloudFallback ? (chAttempt.accuracy || 0) : analysis.accuracy)};">${esc(displayAcc)}</div>
+              <div class="mock-stat-lbl">Accuracy</div>
+            </div>
+            <div class="mock-stat-box">
+              <div class="mock-stat-val">${displayTimeSec !== null ? formatDuration(displayTimeSec) : "-"}</div>
+              <div class="mock-stat-lbl">Total Time</div>
+            </div>
+            <div class="mock-stat-box">
+              <div class="mock-stat-val">${displayTimeSec !== null ? formatAvgTime(displayTimeSec, isCloudFallback ? (chAttempt.totalQuestions || bank.questions.length) : analysis.total) : "-"}</div>
+              <div class="mock-stat-lbl">Avg / Q</div>
+            </div>
+          </div>
+
+          ${!isCloudFallback ? `
+            <div class="mock-summary-bar" aria-hidden="true">
+              <span class="seg-right" style="width:${pctRight.toFixed(1)}%"></span>
+              <span class="seg-wrong" style="width:${pctWrong.toFixed(1)}%"></span>
+              <span class="seg-skip" style="width:${pctSkip.toFixed(1)}%"></span>
+            </div>
+            <div class="mock-summary-counts">
+              <span><i class="mock-dot answered"></i> Right: <strong>${analysis.correct}</strong></span>
+              <span><i class="mock-dot not-answered"></i> Wrong: <strong>${analysis.wrong}</strong></span>
+              <span><i class="mock-dot skip"></i> Skip: <strong>${analysis.skipped}</strong></span>
+            </div>
+          ` : `
+            <div class="mock-callout mock-callout-info" style="margin-top: 6px;">
+              Ye attempt cloud se synced hai — is device par exact picked options cached nahi hain. Neeche live Touch 2 status aur saare explanations dikh rahe hain.
+            </div>
+          `}
+
+          ${isWeakNow && weakReasons.length ? `
+            <div class="mock-callout mock-callout-warning">
+              <strong>Auto Weak-Area Flag:</strong> ${esc(weakReasons.join(" • "))}
+            </div>
+          ` : !isWeakNow ? `
+            <div class="mock-callout mock-callout-success">
+              Badhiya! Is chapter mein ab koi pending Touch 2 weak question nahi hai.
+            </div>
+          ` : ""}
+
+          ${!savedRemote ? `
+            <div class="mock-callout mock-callout-warning">
+              Offline / sync pending — result device par safe hai, internet aate hi Firestore par sync ho jaayega.
+            </div>
+          ` : ""}
+        </div>
+
+        <!-- Difficulty Breakdown Card -->
+        <div class="card">
+          <div class="card-header" style="margin-bottom: 6px;">
+            <div class="card-title">📊 Difficulty Breakdown</div>
+            <span class="badge badge-neutral">${isCloudFallback ? "Question Mix" : "Revealed Post-Submit"}</span>
+          </div>
+          ${renderDifficultyTable(analysis, isCloudFallback)}
+        </div>
+
+        <!-- One-Tap Re-attempt Card -->
+        <div class="card">
+          <div class="card-header" style="margin-bottom: 8px;">
+            <div class="card-title">↻ One-Tap Practice Actions</div>
+          </div>
+          <div class="topic-actions">
+            ${chTouch2Ids.length > 0 ? `
+              <button type="button" class="btn btn-sm btn-warning" data-bank-key="${esc(bank.bankKey)}" onclick="MockUI.reattemptFromSummary(this.dataset.bankKey, 'touch2_only')">
+                ↻ Re-attempt Touch 2 (${chTouch2Ids.length})
+              </button>
+            ` : ""}
+            ${chWrongIds.length > 0 ? `
+              <button type="button" class="btn btn-sm btn-danger" data-bank-key="${esc(bank.bankKey)}" onclick="MockUI.reattemptFromSummary(this.dataset.bankKey, 'wrong_only')">
+                ✕ Wrong Only (${chWrongIds.length})
+              </button>
+            ` : ""}
+            ${chSkippedIds.length > 0 ? `
+              <button type="button" class="btn btn-sm btn-outline" data-bank-key="${esc(bank.bankKey)}" onclick="MockUI.reattemptFromSummary(this.dataset.bankKey, 'skipped_only')">
+                ⏭ Skipped Only (${chSkippedIds.length})
+              </button>
+            ` : ""}
+            <button type="button" class="btn btn-sm btn-primary" data-bank-key="${esc(bank.bankKey)}" onclick="MockUI.reattemptFromSummary(this.dataset.bankKey, 'full')">
+              ▶ Re-take Full Mock
+            </button>
+          </div>
+        </div>
+
+        <!-- Full Solution Review -->
+        <div class="card" style="padding-bottom: 10px;">
+          <div class="card-header" style="margin-bottom: 8px;">
+            <div class="card-title">💡 Solution Review (${filteredItems.length})</div>
+          </div>
+          <div class="exam-pills" style="margin-bottom: 4px;">
+            <button type="button" class="exam-pill ${_reviewFilter === "all" ? "active" : ""}" onclick="MockUI.setReviewFilter('all')">All (${analysis.items.length})</button>
+            <button type="button" class="exam-pill ${_reviewFilter === "wrong" ? "active" : ""}" onclick="MockUI.setReviewFilter('wrong')">Wrong (${cWrong})</button>
+            <button type="button" class="exam-pill ${_reviewFilter === "skipped" ? "active" : ""}" onclick="MockUI.setReviewFilter('skipped')">Skipped (${cSkip})</button>
+            <button type="button" class="exam-pill ${_reviewFilter === "touch2" ? "active" : ""}" onclick="MockUI.setReviewFilter('touch2')">Touch 2 (${cTouch2})</button>
+            <button type="button" class="exam-pill ${_reviewFilter === "correct" ? "active" : ""}" onclick="MockUI.setReviewFilter('correct')">${isCloudFallback ? "Cleared" : "Right"} (${cRight})</button>
+          </div>
+        </div>
+
+        ${filteredItems.length > 0
+          ? filteredItems.map((it) => renderReviewQuestionCard(it, isCloudFallback)).join("")
+          : `
+            <div class="card">
+              <p style="color: var(--text-muted); font-size: var(--fs-sm);">Is filter mein koi question nahi hai.</p>
+            </div>
+          `
+        }
+      </main>
+
+      <footer class="mock-runner-footer">
+        <div class="mock-summary-footer-bar">
+          <button type="button" class="btn btn-sm btn-outline" onclick="MockUI.closeSummary()">← Mocks</button>
+          ${chTouch2Ids.length > 0 ? `
+            <button type="button" class="btn btn-sm btn-warning" data-bank-key="${esc(bank.bankKey)}" onclick="MockUI.reattemptFromSummary(this.dataset.bankKey, 'touch2_only')">
+              ↻ Retry Weak (${chTouch2Ids.length})
+            </button>
+          ` : `
+            <button type="button" class="btn btn-sm btn-primary" data-bank-key="${esc(bank.bankKey)}" onclick="MockUI.reattemptFromSummary(this.dataset.bankKey, 'full')">
+              ▶ Re-take Full
+            </button>
+          `}
+        </div>
+      </footer>
+    `;
+
+    const nextBody = root.querySelector(".mock-runner-body");
+    if (nextBody) {
+      nextBody.scrollTop = resetScroll ? 0 : savedScroll;
+    }
   }
 
   window.MockUI = {
@@ -1530,6 +2082,10 @@
     discardAndExitRunner,
     openSubmitModal,
     submitRunner,
-    closeReceiptAndExit
+    openLastReview,
+    setReviewFilter,
+    closeSummary,
+    reattemptFromSummary,
+    closeReceiptAndExit: closeSummary
   };
 })();
