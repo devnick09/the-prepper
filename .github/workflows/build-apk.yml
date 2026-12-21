@@ -125,9 +125,9 @@ jobs:
           if [ -f assets/icon.png ]; then
             file assets/icon.png
             npx --yes @capacitor/assets generate --android \
-              --iconBackgroundColor '#ffffff' \
+              --iconBackgroundColor '#111827' \
               --iconBackgroundColorDark '#111827' \
-              --splashBackgroundColor '#ffffff' \
+              --splashBackgroundColor '#111827' \
               --splashBackgroundColorDark '#111827'
           else
             echo "assets/icon.png not found — skipping custom icon generation."
