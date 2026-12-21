@@ -10,6 +10,7 @@ window.App = {
     settings: {
       defaultIntervals: [...window.DEFAULT_INTERVALS],
       reminderTime: "08:30",
+      // kept empty silently for notifications.js compatibility
       oneSignalAppId: "",
       oneSignalRestKey: ""
     },
@@ -215,7 +216,7 @@ window.App = {
     );
 
     this.toast(
-      `Saved! Next revision: ${topic.nextDue} (+${intervalDays}d)${pushed ? " • Push Scheduled 🔔" : ""}`
+      `Saved! Next revision: ${topic.nextDue} (+${intervalDays}d)${pushed ? " • Reminder Scheduled 🔔" : ""}`
     );
   },
 
@@ -743,7 +744,13 @@ window.App = {
 
   renderSettingsView() {
     const s = this.state.settings;
-    const permStatus = "Notification" in window ? Notification.permission : "unsupported";
+    const permStatus = typeof Notification !== "undefined" ? Notification.permission : "unsupported";
+    const user = window.PrepperAuth && typeof window.PrepperAuth.getUser === "function"
+      ? window.PrepperAuth.getUser()
+      : null;
+    const userName = user ? (user.displayName || user.email || "User") : "Guest";
+    const userEmail = user && user.email ? user.email : "";
+    const initial = (userName.trim()[0] || "U").toUpperCase();
 
     return `
       <div class="card">
@@ -774,52 +781,85 @@ window.App = {
 
       <div class="card">
         <div class="card-header">
-          <div class="card-title">🔔 Background Push Notifications (OneSignal + PWA)</div>
+          <div class="card-title">🔔 Reminders & Calendar</div>
           <span class="badge ${permStatus === "granted" ? "badge-success" : "badge-warning"}">
-            Browser Permission: ${permStatus}
+            Permission: ${permStatus}
           </span>
         </div>
 
-        <div class="form-row">
-          <div class="form-group">
-            <label>Daily Preferred Reminder Time</label>
-            <input type="time" class="form-control" value="${s.reminderTime}" onchange="App.updateSetting('reminderTime', this.value)" />
-          </div>
-          <div class="form-group">
-            <label>OneSignal App ID (Free Account)</label>
-            <input type="text" class="form-control" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" value="${this.escapeHtml(s.oneSignalAppId)}" onchange="App.updateSetting('oneSignalAppId', this.value)" />
-          </div>
-        </div>
-
         <div class="form-group">
-          <label>OneSignal REST API Key (Stored ONLY on your device)</label>
-          <input type="password" class="form-control" placeholder="Paste OneSignal REST API Key for auto-scheduled push" value="${this.escapeHtml(s.oneSignalRestKey)}" onchange="App.updateSetting('oneSignalRestKey', this.value)" />
+          <label>Daily Preferred Reminder Time</label>
+          <input type="time" class="form-control" value="${s.reminderTime}" onchange="App.updateSetting('reminderTime', this.value)" />
         </div>
 
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button class="btn btn-primary" onclick="App.triggerEnablePush()">🔔 Enable Push Notifications</button>
-          <button class="btn btn-outline" onclick="App.triggerTestPush()">🧪 Send Test Notification</button>
-          <button class="btn btn-outline" onclick="App.exportUpcomingICS()">📅 Download .ics Calendar Reminders</button>
+          <button class="btn btn-primary" onclick="App.triggerEnablePush()">🔔 Enable Notifications</button>
+          <button class="btn btn-outline" onclick="App.triggerTestPush()">🧪 Test Notification</button>
+          <button class="btn btn-outline" onclick="App.exportUpcomingICS()">📅 Export .ics Calendar</button>
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <div class="card-title">💾 Device Data Backup & Restore</div>
+          <div class="card-title">👤 Account & Data</div>
+          <span class="badge badge-success">Cloud Synced</span>
         </div>
-        <p style="font-size:0.84rem; color:var(--text-muted); margin-bottom:10px;">
-          Aapka saara syllabus, revision history aur settings aapke device ke <strong>Local Storage</strong> mein safe hai. Phone/browser change karne par backup file export/import karein.
-        </p>
+
+        ${user ? `
+          <div style="display:flex; align-items:center; gap:12px; padding:10px 0 14px; border-bottom:1px solid var(--border); margin-bottom:14px;">
+            <span style="width:40px; height:40px; border-radius:50%; background:var(--primary); color:#fff; font-weight:700; display:inline-flex; align-items:center; justify-content:center; overflow:hidden; flex-shrink:0;">
+              ${user.photoURL
+                ? `<img src="${this.escapeHtml(user.photoURL)}" alt="" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:cover;" onerror="this.remove(); this.parentNode.textContent='${this.escapeHtml(initial)}';" />`
+                : this.escapeHtml(initial)
+              }
+            </span>
+            <div style="min-width:0;">
+              <div style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${this.escapeHtml(userName)}</div>
+              ${userEmail ? `<div style="font-size:0.82rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${this.escapeHtml(userEmail)}</div>` : ""}
+            </div>
+          </div>
+        ` : ""}
+
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button class="btn btn-success" onclick="App.exportBackup()">⬇️ Download Backup (.json)</button>
-          <label class="btn btn-outline" style="cursor:pointer;">
-            ⬆️ Restore Backup (.json)
-            <input type="file" accept=".json" style="display:none;" onchange="App.importBackup(event)" />
-          </label>
-          <button class="btn btn-danger" onclick="App.resetAllData()">⚠️ Reset Default Syllabus</button>
+          <button class="btn btn-outline" onclick="App.exportBackup()">⬇️ Export JSON</button>
+          <button class="btn btn-danger" onclick="App.openLogoutModal()">🚪 Log Out</button>
         </div>
       </div>
     `;
+  },
+
+  openLogoutModal() {
+    this.openModal(
+      "Log Out?",
+      `<p style="font-size:0.92rem; color:var(--text-muted); margin:0; line-height:1.5;">
+        Aapka progress Firebase Cloud par synced rahega. Kya aap is account se log out karna chahte hain?
+      </p>`,
+      `
+        <button class="btn btn-outline" onclick="App.closeModal()">Cancel</button>
+        <button class="btn btn-danger" id="confirm-logout-btn" onclick="App.confirmLogout()">Log Out</button>
+      `
+    );
+  },
+
+  async confirmLogout() {
+    const btn = document.getElementById("confirm-logout-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Logging out...";
+    }
+    try {
+      if (window.PrepperAuth && typeof window.PrepperAuth.signOut === "function") {
+        await window.PrepperAuth.signOut();
+      } else {
+        throw new Error("Auth module ready nahi hai.");
+      }
+    } catch (err) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Log Out";
+      }
+      this.toast(`Logout error: ${err.message || err}`);
+    }
   },
 
   updateGlobalInterval(idx, val) {
@@ -1201,47 +1241,20 @@ window.App = {
   },
 
   exportBackup() {
-    const blob = new Blob([JSON.stringify(this.state, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `the-prepper-backup-${this.todayStr()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    this.toast("JSON Backup download ho gaya!");
-  },
-
-  importBackup(event) {
-    const file = event.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      try {
-        const parsed = JSON.parse(e.target.result);
-        if (!parsed.exams || !Array.isArray(parsed.exams)) {
-          throw new Error("Invalid backup file");
-        }
-        this.state = {
-          ...this.state,
-          ...parsed,
-          settings: { ...this.state.settings, ...(parsed.settings || {}) }
-        };
-        this.saveState();
-        this.render();
-        this.toast("Backup successfully restore ho gaya!");
-      } catch (err) {
-        this.toast("Invalid backup file!");
-      }
-    };
-    reader.readAsText(file);
-  },
-
-  resetAllData() {
-    if (!confirm("Saara custom progress delete hokar default syllabus restore hoga. Continue?")) return;
-    localStorage.removeItem(this.STORAGE_KEY);
-    this.loadState();
-    this.render();
-    this.toast("Default syllabus restored.");
+    try {
+      const blob = new Blob([JSON.stringify(this.state, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `the-prepper-backup-${this.todayStr()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.toast("JSON export ho gaya!");
+    } catch (err) {
+      this.toast("Export failed!");
+    }
   },
 
   escapeHtml(str) {
