@@ -41,59 +41,108 @@
   }
 
   function clearAppLocalData() {
-    const toRemove = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (isAppSyncKey(k)) toRemove.push(k);
+    const prevApplying = isApplyingRemote;
+    isApplyingRemote = true;
+    try {
+      const toRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (isAppSyncKey(k)) toRemove.push(k);
+      }
+      toRemove.forEach((k) => origRemoveItem.call(localStorage, k));
+    } finally {
+      isApplyingRemote = prevApplying;
     }
-    toRemove.forEach((k) => localStorage.removeItem(k));
   }
 
   let currentUser = null;
   let appBooted = false;
   let isApplyingRemote = false;
+  let isLoggingOut = false;
+  let googleAuthReady = false;
   let syncTimer = null;
   let lastSyncedSnapshot = "";
+  let unsubscribeSnapshot = null;
+
+  async function ensureGoogleAuthInit() {
+    if (
+      googleAuthReady ||
+      !window.Capacitor ||
+      !window.Capacitor.isNativePlatform ||
+      !window.Capacitor.isNativePlatform() ||
+      !window.Capacitor.Plugins ||
+      !window.Capacitor.Plugins.GoogleAuth
+    ) {
+      return null;
+    }
+    const GoogleAuth = window.Capacitor.Plugins.GoogleAuth;
+    await GoogleAuth.initialize({
+      clientId: WEB_CLIENT_ID,
+      scopes: ["profile", "email"],
+      grantOfflineAccess: true
+    });
+    googleAuthReady = true;
+    return GoogleAuth;
+  }
+
+  async function pushLocalStateNow() {
+    if (!currentUser || isApplyingRemote) return;
+    const payload = getSyncableLocalData();
+    const serialized = JSON.stringify(payload);
+
+    if (!serialized || serialized === "{}" || serialized === lastSyncedSnapshot) {
+      return;
+    }
+
+    lastSyncedSnapshot = serialized;
+    let structuredFields = {};
+
+    if (payload.the_prepper_state_v1) {
+      try {
+        const parsed = JSON.parse(payload.the_prepper_state_v1);
+        if (Array.isArray(parsed.exams)) structuredFields.exams = parsed.exams;
+        if (parsed.settings) structuredFields.settings = parsed.settings;
+      } catch (e) {}
+    }
+
+    await db
+      .collection("users")
+      .doc(currentUser.uid)
+      .collection("appData")
+      .doc("state")
+      .set({
+        exams: structuredFields.exams || [],
+        settings: structuredFields.settings || {},
+        storage: payload,
+        email: currentUser.email || "",
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+  }
 
   function scheduleCloudPush() {
-    if (!currentUser || isApplyingRemote) return;
+    if (!currentUser || isApplyingRemote || isLoggingOut) return;
     clearTimeout(syncTimer);
     syncTimer = setTimeout(async () => {
       try {
-        const payload = getSyncableLocalData();
-        const serialized = JSON.stringify(payload);
-
-        if (!serialized || serialized === "{}" || serialized === lastSyncedSnapshot) {
-          return;
-        }
-
-        lastSyncedSnapshot = serialized;
-        let structuredFields = {};
-
-        if (payload.the_prepper_state_v1) {
-          try {
-            const parsed = JSON.parse(payload.the_prepper_state_v1);
-            if (Array.isArray(parsed.exams)) structuredFields.exams = parsed.exams;
-            if (parsed.settings) structuredFields.settings = parsed.settings;
-          } catch (e) {}
-        }
-
-        await db
-          .collection("users")
-          .doc(currentUser.uid)
-          .collection("appData")
-          .doc("state")
-          .set({
-            exams: structuredFields.exams || [],
-            settings: structuredFields.settings || {},
-            storage: payload,
-            email: currentUser.email || "",
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-          });
+        await pushLocalStateNow();
       } catch (err) {
         console.error("Firestore sync write error:", err);
       }
     }, 800);
+  }
+
+  async function flushCloudPushWithTimeout(ms = 2500) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    if (!currentUser || navigator.onLine === false) return;
+    try {
+      await Promise.race([
+        pushLocalStateNow(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("flush-timeout")), ms))
+      ]);
+    } catch (err) {
+      console.warn("Pending sync flush skipped:", err.message || err);
+    }
   }
 
   const origSetItem = Storage.prototype.setItem;
@@ -139,9 +188,13 @@
         text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.4);
       }
       .tp-auth-logo {
-        width: 52px; height: 52px; border-radius: 14px; background: #4f46e5;
+        width: 60px; height: 60px; border-radius: 16px; background: #4f46e5;
         color: #fff; font-weight: 800; font-size: 20px; display: inline-flex;
         align-items: center; justify-content: center; margin-bottom: 14px;
+        overflow: hidden; padding: 0;
+      }
+      .tp-auth-logo img {
+        width: 100%; height: 100%; object-fit: cover; display: block;
       }
       .tp-google-btn {
         margin-top: 20px; width: 100%; padding: 12px 16px; border-radius: 12px;
@@ -157,7 +210,9 @@
     overlay.id = "tp-auth-overlay";
     overlay.innerHTML = `
       <div class="tp-auth-card">
-        <div class="tp-auth-logo">TP</div>
+        <div class="tp-auth-logo">
+          <img src="./assets/icon.png" alt="The Prepper" onerror="this.remove(); this.parentNode.textContent='TP';" />
+        </div>
         <h2 style="margin:0 0 6px;font-size:20px;">The Prepper Cloud</h2>
         <p id="tp-auth-status" style="margin:0;font-size:13px;color:#94a3b8;line-height:1.5;">
           Checking login session...
@@ -179,19 +234,8 @@
     status.textContent = "Opening Google Sign-In...";
 
     try {
-      if (
-        window.Capacitor &&
-        window.Capacitor.isNativePlatform &&
-        window.Capacitor.isNativePlatform() &&
-        window.Capacitor.Plugins &&
-        window.Capacitor.Plugins.GoogleAuth
-      ) {
-        const GoogleAuth = window.Capacitor.Plugins.GoogleAuth;
-        await GoogleAuth.initialize({
-          clientId: WEB_CLIENT_ID,
-          scopes: ["profile", "email"],
-          grantOfflineAccess: true
-        });
+      const GoogleAuth = await ensureGoogleAuthInit();
+      if (GoogleAuth) {
         const googleUser = await GoogleAuth.signIn();
         const idToken = googleUser.authentication && googleUser.authentication.idToken;
         if (!idToken) throw new Error("Google ID Token nahi mila.");
@@ -209,45 +253,53 @@
     }
   }
 
-  function renderUserPill(user) {
-    const actions = document.querySelector(".topbar-actions");
-    if (!actions) return;
-    let pill = document.getElementById("tp-user-pill");
-    if (!pill) {
-      pill = document.createElement("div");
-      pill.id = "tp-user-pill";
-      pill.className = "tp-user-pill";
-      actions.appendChild(pill);
+  function detachSnapshotListener() {
+    if (typeof unsubscribeSnapshot === "function") {
+      try {
+        unsubscribeSnapshot();
+      } catch (e) {}
+      unsubscribeSnapshot = null;
     }
-    const rawName = (user.displayName || user.email || "User").trim();
-    const firstName = rawName.split(" ")[0];
-    const initial = (firstName[0] || "U").toUpperCase();
-    pill.innerHTML = `
-      <span class="tp-avatar">
-        ${initial}
-        ${user.photoURL ? `<img src="${user.photoURL}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : ""}
-      </span>
-      <span class="tp-user-name">${firstName}</span>
-      <button class="tp-logout-btn" id="tp-logout-trigger" title="Sign Out">Exit</button>
-    `;
-    document.getElementById("tp-logout-trigger").onclick = async () => {
-      if (
-        window.Capacitor &&
-        window.Capacitor.isNativePlatform &&
-        window.Capacitor.isNativePlatform() &&
-        window.Capacitor.Plugins &&
-        window.Capacitor.Plugins.GoogleAuth
-      ) {
-        await window.Capacitor.Plugins.GoogleAuth.signOut().catch(() => {});
+  }
+
+  async function signOutUser() {
+    if (isLoggingOut) return;
+    isLoggingOut = true;
+
+    try {
+      await flushCloudPushWithTimeout(2500);
+      detachSnapshotListener();
+
+      const modalOverlay = document.getElementById("modal-overlay");
+      if (modalOverlay) modalOverlay.classList.add("hidden");
+
+      const GoogleAuth = await ensureGoogleAuthInit().catch(() => null);
+      if (GoogleAuth) {
+        await GoogleAuth.signOut().catch((err) => {
+          console.warn("Native GoogleAuth signOut warning:", err);
+        });
       }
-      await auth.signOut();
-      clearAppLocalData();
+
       if (window.MockService && typeof window.MockService.clearUserCache === "function") {
         window.MockService.clearUserCache();
       }
-      window.location.reload();
-    };
+
+      await auth.signOut();
+      clearAppLocalData();
+      currentUser = null;
+      lastSyncedSnapshot = "";
+    } catch (err) {
+      console.error("Sign out failed:", err);
+      throw err;
+    } finally {
+      isLoggingOut = false;
+    }
   }
+
+  window.PrepperAuth = {
+    getUser: () => currentUser,
+    signOut: signOutUser
+  };
 
   function loadScript(src) {
     return new Promise((resolve, reject) => {
@@ -272,7 +324,7 @@
         }
       });
     }
-    await loadScript("./app.js?v=7");
+    await loadScript("./app.js?v=8");
     setTimeout(() => scheduleCloudPush(), 1000);
   }
 
@@ -281,6 +333,9 @@
     const overlay = document.getElementById("tp-auth-overlay");
     const status = document.getElementById("tp-auth-status");
     const btn = document.getElementById("tp-google-signin-btn");
+
+    detachSnapshotListener();
+    clearTimeout(syncTimer);
 
     if (!user) {
       currentUser = null;
@@ -295,7 +350,6 @@
     currentUser = user;
     status.textContent = "Cloud database se syllabus load ho raha hai...";
     btn.style.display = "none";
-    renderUserPill(user);
 
     const stateDocRef = db.collection("users").doc(user.uid).collection("appData").doc("state");
 
@@ -334,32 +388,57 @@
     }
 
     overlay.classList.add("hidden");
-    await bootAppScripts();
 
-    stateDocRef.onSnapshot((docSnap) => {
-      if (!docSnap.exists || docSnap.metadata.hasPendingWrites) return;
-      const remoteStorage = docSnap.data().storage || {};
-      const cleanRemote = {};
-      Object.keys(remoteStorage)
-        .sort()
-        .forEach((k) => {
-          if (isAppSyncKey(k) && remoteStorage[k] !== null) {
-            cleanRemote[k] = remoteStorage[k];
+    if (!appBooted) {
+      await bootAppScripts();
+    } else {
+      if (window.MockService && typeof window.MockService.init === "function") {
+        window.MockService.init({ db, auth, user: currentUser }).then(() => {
+          if (window.MockUI && typeof window.MockUI.onCloudReady === "function") {
+            window.MockUI.onCloudReady();
           }
         });
-
-      const remoteSerialized = JSON.stringify(cleanRemote);
-      if (remoteSerialized === lastSyncedSnapshot) return;
-
-      isApplyingRemote = true;
-      lastSyncedSnapshot = remoteSerialized;
-      Object.keys(cleanRemote).forEach((k) => {
-        origSetItem.call(localStorage, k, cleanRemote[k]);
-      });
-      if (window.App && typeof window.App.init === "function") {
-        window.App.init();
       }
-      isApplyingRemote = false;
-    });
+      if (window.App && typeof window.App.init === "function") {
+        window.App.selectedExamId = "all";
+        window.App.currentTab = "today";
+        window.App.init();
+        if (typeof window.App.switchTab === "function") {
+          window.App.switchTab("today");
+        }
+      }
+      setTimeout(() => scheduleCloudPush(), 1000);
+    }
+
+    unsubscribeSnapshot = stateDocRef.onSnapshot(
+      (docSnap) => {
+        if (!docSnap.exists || docSnap.metadata.hasPendingWrites || isLoggingOut) return;
+        const remoteStorage = docSnap.data().storage || {};
+        const cleanRemote = {};
+        Object.keys(remoteStorage)
+          .sort()
+          .forEach((k) => {
+            if (isAppSyncKey(k) && remoteStorage[k] !== null) {
+              cleanRemote[k] = remoteStorage[k];
+            }
+          });
+
+        const remoteSerialized = JSON.stringify(cleanRemote);
+        if (remoteSerialized === lastSyncedSnapshot) return;
+
+        isApplyingRemote = true;
+        lastSyncedSnapshot = remoteSerialized;
+        Object.keys(cleanRemote).forEach((k) => {
+          origSetItem.call(localStorage, k, cleanRemote[k]);
+        });
+        if (window.App && typeof window.App.init === "function") {
+          window.App.init();
+        }
+        isApplyingRemote = false;
+      },
+      (err) => {
+        if (!isLoggingOut) console.warn("Snapshot listener closed:", err.code || err.message);
+      }
+    );
   });
 })();
