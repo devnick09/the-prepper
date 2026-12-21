@@ -264,7 +264,7 @@
     appBooted = true;
     await loadScript("./notifications.js?v=6");
     await loadScript("./mock-service.js?v=1");
-    await loadScript("./mock-ui.js?v=2");
+    await loadScript("./mock-ui.js?v=3");
     if (window.MockService && typeof window.MockService.init === "function") {
       window.MockService.init({ db, auth, user: currentUser }).then(() => {
         if (window.MockUI && typeof window.MockUI.onCloudReady === "function") {
